@@ -10,7 +10,7 @@ import {onMessage} from "webext-bridge/content-script"
 import browser from "webextension-polyfill";
 import {createAlertStringForMyExtension} from "~/utils/AlertMessageCreator";
 import {addDownloads, addYtDlpPageDownload} from "~/contentscripts/AddDownloads";
-import {sendMessage} from "webext-bridge/options";
+import {sendMessage} from "webext-bridge/content-script";
 import {DefinedCommands} from "~/message/Commands";
 import {defineExtensionEntry} from "~/utils/DefineExtensionEntry";
 import ContentScriptEntryType from "~/utils/EntryPointTypes/ContentScript/ContentScriptEntryType";
@@ -80,24 +80,28 @@ export default defineExtensionEntry()
                 renderMediaPopup()
             }
 
-            MediaPopup.setItemClickListener((media) => {
-                if (ytdlpPageUris.has(media.uri)) {
-                    addYtDlpPageDownload(media.uri, media.displayName ?? null, location.href)
-                    MediaPopup.toggleList(false)
-                    return
-                }
-                const addDownloadType = media.type
-                addDownloads([
-                    {
-                        link: media.uri,
-                        suggestedName: media.suggestedFullName ?? "",
-                        type: addDownloadType,
-                        downloadPage: location.href,
-                        headers: media.requestHeaders ?? null,
-                        description: null
+            MediaPopup.setItemClickListener(async (media) => {
+                try {
+                    if (ytdlpPageUris.has(media.uri)) {
+                        await addYtDlpPageDownload(media.uri, media.displayName ?? null, location.href)
+                        MediaPopup.toggleList(false)
+                        return
                     }
-                ])
-                MediaPopup.toggleList(false)
+                    const addDownloadType = media.type
+                    await addDownloads([
+                        {
+                            link: media.uri,
+                            suggestedName: media.suggestedFullName ?? "",
+                            type: addDownloadType,
+                            downloadPage: location.href,
+                            headers: media.requestHeaders ?? null,
+                            description: null
+                        }
+                    ])
+                    MediaPopup.toggleList(false)
+                } catch (e) {
+                    console.error("grabbo: failed to add media download", e)
+                }
             })
 
             if (Configs.getLatestConfig().popupEnabled) {

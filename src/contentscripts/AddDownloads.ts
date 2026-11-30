@@ -1,21 +1,30 @@
 import {DownloadRequestHeaders, DownloadRequestItem} from "~/interfaces/DownloadRequestItem";
-import {sendMessage} from "webext-bridge/options";
+import {sendMessage} from "webext-bridge/content-script";
 import * as Configs from "~/configs/Config"
 import {DefinedCommands} from "~/message/Commands";
 import browser from "webextension-polyfill";
 
 export async function addDownloads(downloadItems: Array<DownloadRequestItem>) {
     if (Configs.getLatestConfig().sendHeaders) {
-        const headersOfLinks = await sendMessage(DefinedCommands.GET_HEADERS, downloadItems.map(i => i.link))
+        // Only fetch headers for items that don't already have them
+        const needHeaders = downloadItems.some(i => !i.headers)
+        let headersOfLinks: (DownloadRequestHeaders | null)[] = []
+        if (needHeaders) {
+            try {
+                headersOfLinks = await sendMessage(DefinedCommands.GET_HEADERS, downloadItems.map(i => i.link), "background")
+            } catch (e) {
+                console.warn("grabbo: failed to get headers from background", e)
+            }
+        }
         downloadItems = downloadItems.map((value, index) => {
             // some download items might have headers so we use them instead
             return {
                 ...value,
-                headers: value.headers ?? headersOfLinks[index],
+                headers: value.headers ?? headersOfLinks[index] ?? null,
             } as DownloadRequestItem
         })
     } else {
-        downloadItems = downloadItems.map((value, index) => {
+        downloadItems = downloadItems.map((value) => {
             return {
                 ...value,
                 headers: null, // remove headers if user don't want to send headers

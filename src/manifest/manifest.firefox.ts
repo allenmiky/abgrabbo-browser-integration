@@ -17,6 +17,18 @@ export function getManifestForFirefox(): ManifestV2 {
         browser_specific_settings: {
             gecko: {
                 id: "firefox-integration@abdownloadmanager.com",
+                data_collection_permissions: {
+                    required: {
+                        access: [],
+                        collect: [],
+                        share: [],
+                    },
+                    optional: {
+                        access: [],
+                        collect: [],
+                        share: [],
+                    }
+                }
             }
         },
         browser_action: getBrowserActionInfo(),
