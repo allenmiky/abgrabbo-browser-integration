@@ -14,6 +14,7 @@ import * as DateUtils from "~/utils/DateUtils";
 import {OnMediaInterceptedFromRequestListener} from "~/media/OnMediaInterceptedFromRequestListener";
 import {MEDIA_BLACKLIST_URLS} from "~/media/MediaBlackList";
 import {getContentLength, getContentType} from "~/utils/HeaderUtils";
+import {detectMediaByHeaders} from "~/media/MediaHeaderDetector";
 import {getFileExtension, getFileFromHeaders, getFileFromUrl} from "~/utils/URLUtils";
 import _ from "lodash";
 import * as BackgroundSharedState from "~/background/BackgroundSharedState";
@@ -325,7 +326,9 @@ export abstract class DownloadLinkInterceptor {
                 this.checkForDirectMedia(details, request.finalRequest)
             },
             {
-                types: ["media"],
+                // Media often arrives as XHR/fetch or an opaque "other" request.
+                // These all go to the popup list only, never to auto-capture.
+                types: ["media", "xmlhttprequest", "other", "object"],
                 urls: ["*://*/*"],
             },
             [
@@ -655,10 +658,16 @@ export abstract class DownloadLinkInterceptor {
         if (!this.shouldProcessMedia(details)) {
             return
         }
+        const requestHeaders = getHeaders(request.requestHeaders)
+        const responseHeaders = getHeaders(details.responseHeaders)
         const isMedia = this.isDirectMedia(
             details.url,
-            getHeaders(request.requestHeaders),
-            getHeaders(details.responseHeaders),
+            requestHeaders,
+            responseHeaders,
+        ) || detectMediaByHeaders(
+            details.url,
+            requestHeaders,
+            responseHeaders,
         );
         if (isMedia) {
             this.onMediaDetected(

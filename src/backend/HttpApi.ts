@@ -16,11 +16,38 @@ export function createHttpApiClient(
     )
 }
 
+const REQUEST_TIMEOUT_MS = 2_000
+const MAX_ATTEMPTS = 2
+
 export class HttpApi implements IAppApi {
     constructor(private apiUrl: string) {
     }
 
+    private isRetryable(e: unknown): boolean {
+        // Only connection/timeout failures. HTTP errors (4xx/5xx) must not be
+        // retried, they are answered by the app and won't change on a retry.
+        return e instanceof NetworkError || isNetworkError(e)
+    }
+
     private async request(
+        path: string,
+        payload: any,
+    ) {
+        let lastError: unknown
+        for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+            try {
+                return await this.requestOnce(path, payload)
+            } catch (e) {
+                lastError = e
+                if (!this.isRetryable(e) || attempt === MAX_ATTEMPTS - 1) {
+                    throw e
+                }
+            }
+        }
+        throw lastError
+    }
+
+    private async requestOnce(
         path: string,
         payload: any,
     ) {
@@ -29,9 +56,8 @@ export class HttpApi implements IAppApi {
         if (!isNullOrBlank(apiKey)) {
             headers[Constants.authHeaderName] = apiKey
         }
-        const timeout = 500
         const controller = new AbortController()
-        const id = setTimeout(() => controller.abort(), timeout)
+        const id = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
         let response: Response
         try {
             response = await fetch(this.apiUrl + path, {

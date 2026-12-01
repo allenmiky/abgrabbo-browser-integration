@@ -6,6 +6,8 @@ import browser from "webextension-polyfill";
 import {defaultDownloadRequestOptions, DownloadRequestOptions} from "~/interfaces/DownloadRequestOptions";
 import {getLatestConfig} from "~/configs/Config";
 import {run} from "~/utils/ScopeFunctions";
+import {getBrowserProxy} from "~/utils/BrowserProxy";
+import {registerBrowserFallback} from "~/background/BrowserDownloadFallback";
 
 export async function addDownload(
     data: DownloadRequestItem[],
@@ -16,10 +18,17 @@ export async function addDownload(
         options.silentAdd = true
         options.silentStart = config.silentStartDownload
     }
+    // Use the browser's own proxy for this download when we can read it, so
+    // IP-bound signed URLs keep matching the browser's egress IP.
+    const browserProxy = await getBrowserProxy()
+    const items = browserProxy
+        ? data.map(item => ({...item, browserProxy: item.browserProxy ?? browserProxy}))
+        : data
+    options.clientToken = registerBrowserFallback(items)
     const response = !!await usingBackend(async () => {
-        return await backend.addDownload(data, options)
+        return await backend.addDownload(items, options)
     });
-    if (response && config.silentAddDownload && data.length == 1) {
+    if (response && config.silentAddDownload && items.length == 1) {
         run(() => {
             try {
                 browser.notifications?.create({

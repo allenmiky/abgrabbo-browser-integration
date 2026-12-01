@@ -11,6 +11,8 @@ import {DefinedCommands} from "~/message/Commands";
 import {defineExtensionEntry} from "~/utils/DefineExtensionEntry";
 import platformInfoProvider from "~/utils/platform/InitPlatformFromBackground";
 import BackgroundEntryType from "~/utils/EntryPointTypes/background/BackgroundEntryType";
+import {mediaRegistry} from "~/media/MediaRegistry";
+import {bootBrowserDownloadFallback} from "~/background/BrowserDownloadFallback";
 
 function receiveMessageFromContentScripts() {
     onMessage(DefinedCommands.ADD_DOWNLOAD, async (msg) => {
@@ -37,6 +39,11 @@ function receiveMessageFromContentScripts() {
     onMessage(DefinedCommands.GET_PLATFORM, async () => {
         return await platformInfoProvider.getPlatformInfo()
     })
+    // Replay after a reload: the content script boots after the background has
+    // already seen the media response, so the original push would be lost.
+    onMessage(DefinedCommands.GET_DETECTED_MEDIA, (msg) => {
+        return mediaRegistry.getDetectedMediaForTab(msg.sender.tabId)
+    })
 }
 
 export default defineExtensionEntry()
@@ -48,6 +55,7 @@ export default defineExtensionEntry()
                 disposable.add(keepListeningToEvents())
             }
             await Backend.boot()
+            bootBrowserDownloadFallback()
             await initializeOptions()
             redirectDownloadLinksToMe()
             receiveMessageFromContentScripts()

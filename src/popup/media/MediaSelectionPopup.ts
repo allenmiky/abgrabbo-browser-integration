@@ -5,6 +5,80 @@ let popupEl: HTMLDivElement | null = null
 let dismissed = false
 let listVisible = false // start collapsed
 let onItemClick: ((item: DownloadableMedia) => void) | undefined
+/** Remember where the user dropped the popup so re-renders don't reset it. */
+let droppedPosition: { left: number, top: number } | null = null
+
+function clampToViewport(left: number, top: number, el: HTMLElement) {
+    const maxLeft = Math.max(2, window.innerWidth - el.offsetWidth - 2)
+    const maxTop = Math.max(2, window.innerHeight - el.offsetHeight - 2)
+    return {
+        left: Math.min(Math.max(2, left), maxLeft),
+        top: Math.min(Math.max(2, top), maxTop),
+    }
+}
+
+function applyPosition(el: HTMLDivElement, left: number, top: number) {
+    const pos = clampToViewport(left, top, el)
+    el.style.position = "fixed"
+    el.style.left = `${pos.left}px`
+    el.style.top = `${pos.top}px`
+}
+
+function makeDraggable(wrapper: HTMLDivElement, header: HTMLDivElement) {
+    let startX = 0
+    let startY = 0
+    let originLeft = 0
+    let originTop = 0
+    let dragging = false
+    let moved = false
+
+    header.addEventListener("pointerdown", (e) => {
+        if ((e.target as HTMLElement).closest(".abdm-media-close-btn")) return
+        if (e.pointerType === "mouse" && e.button !== 0) return
+        const rect = wrapper.getBoundingClientRect()
+        startX = e.clientX
+        startY = e.clientY
+        originLeft = rect.left
+        originTop = rect.top
+        dragging = true
+        moved = false
+        try {
+            header.setPointerCapture(e.pointerId)
+        } catch (ignored) {
+            // capture is best-effort; window listeners would also work
+        }
+    })
+
+    header.addEventListener("pointermove", (e) => {
+        if (!dragging) return
+        const dx = e.clientX - startX
+        const dy = e.clientY - startY
+        if (!moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) return
+        moved = true
+        applyPosition(wrapper, originLeft + dx, originTop + dy)
+    })
+
+    const finish = (e: PointerEvent) => {
+        if (!dragging) return
+        dragging = false
+        try {
+            if (header.hasPointerCapture(e.pointerId)) {
+                header.releasePointerCapture(e.pointerId)
+            }
+        } catch (ignored) {
+            // ignored
+        }
+        if (moved) {
+            const rect = wrapper.getBoundingClientRect()
+            droppedPosition = {left: rect.left, top: rect.top}
+            // Swallow the click that follows a drag so the list doesn't toggle.
+            header.dataset.justDragged = "true"
+            window.setTimeout(() => delete header.dataset.justDragged, 0)
+        }
+    }
+    header.addEventListener("pointerup", finish)
+    header.addEventListener("pointercancel", finish)
+}
 
 /**
  * Create the main popup element
@@ -12,58 +86,76 @@ let onItemClick: ((item: DownloadableMedia) => void) | undefined
 function createPopup() {
     if (popupEl) return popupEl
     const downloadMediaTitle = browser.i18n.getMessage("download_media_title")
-    const iconUrl = typeof browser !== "undefined" && browser?.runtime?.getURL 
-        ? browser.runtime.getURL("icons/icon-48.png") 
+    const iconUrl = typeof browser !== "undefined" && browser?.runtime?.getURL
+        ? browser.runtime.getURL("icons/icon-48.png")
         : ""
     const wrapper = document.createElement("div")
     wrapper.className = "abdm-extension"
-    wrapper.style.position = "fixed"
-    wrapper.style.top = "8px"
-    wrapper.style.left = "8px"
-    wrapper.style.zIndex = "999999"
-    wrapper.style.display = "flex"
-    wrapper.style.flexDirection = "column"
-    wrapper.style.alignItems = "start"
-    wrapper.style.gap = "4px"
-    wrapper.style.direction = "ltr"
 
     // Create style element using textContent to avoid CSP violation
     const styleEl = document.createElement("style")
     styleEl.textContent = `
+      .abdm-extension {
+        --abdm-bg: #202125;
+        --abdm-hover: #2c2e33;
+        --abdm-border: #3a3d43;
+        --abdm-text: #e9eaec;
+        --abdm-muted: #9aa0a6;
+        --abdm-accent: #6aa5ff;
+        --abdm-green: #56c9a0;
+        --abdm-amber: #e8b45c;
+        --abdm-shadow: 0 4px 14px rgba(0,0,0,.45);
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 2px;
+        direction: ltr;
+        color: var(--abdm-text);
+        z-index: 999999;
+      }
+      @media (prefers-color-scheme: light) {
+        .abdm-extension {
+          --abdm-bg: #ffffff;
+          --abdm-hover: #f1f4f8;
+          --abdm-border: #dde2e8;
+          --abdm-text: #202328;
+          --abdm-muted: #70767e;
+          --abdm-accent: #1a6fd4;
+          --abdm-green: #148a5f;
+          --abdm-amber: #a9700a;
+          --abdm-shadow: 0 4px 14px rgba(20,30,50,.16);
+        }
+      }
       .abdm-extension * {
-        font-family: "JetBrains Mono", "Fira Code", ui-monospace, sans-serif !important;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         box-sizing: border-box;
       }
       .abdm-media-header {
         display: flex;
         align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        border-radius: 6px;
-        padding: 6px 12px;
-        background: #262626;
-        border: 1px solid #000;
-        outline: 1px solid #404040;
-        box-shadow: 0 8px 24px rgba(0,0,0,0.6);
-        cursor: pointer;
-        color: #e6e6e6;
-        font-size: 12px;
+        gap: 6px;
+        padding: 4px 8px;
+        border-radius: 5px;
+        background: var(--abdm-bg);
+        border: 1px solid var(--abdm-border);
+        box-shadow: var(--abdm-shadow);
+        color: var(--abdm-text);
+        font-size: 11px;
         font-weight: 500;
+        cursor: grab;
+        touch-action: none;
         user-select: none;
-        transition: all 0.15s ease;
       }
-      .abdm-media-header:hover {
-        background: #353535;
-      }
-      .abdm-media-header .appIcon,
-      .abdm-media-header .title-wrapper,
-      .abdm-media-header .abdm-media-close-btn {
-        display: flex;
-        align-items: center;
+      .abdm-media-header:active { cursor: grabbing; }
+      .abdm-drag-grip {
+        font-size: 10px;
+        color: var(--abdm-muted);
+        letter-spacing: -2px;
+        line-height: 1;
       }
       .abdm-media-header .appIcon {
-        width: 16px;
-        height: 16px;
+        width: 13px;
+        height: 13px;
         flex-shrink: 0;
       }
       .abdm-media-header .appIcon img {
@@ -72,67 +164,91 @@ function createPopup() {
         object-fit: contain;
       }
       .abdm-media-header .title-wrapper {
-        gap: 6px;
-        user-select: none;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        white-space: nowrap;
       }
       .abdm-media-header .count-text {
-        color: #2f7bf2;
-        font-weight: bold;
+        color: var(--abdm-accent);
+        font-weight: 600;
       }
       .abdm-media-header .abdm-media-close-btn {
+        margin-left: auto;
         cursor: pointer;
-        width: 14px;
-        height: 14px;
+        width: 12px;
+        height: 12px;
         flex-shrink: 0;
-        color: #93939a;
-        transition: color 0.15s ease;
+        color: var(--abdm-muted);
       }
       .abdm-media-header .abdm-media-close-btn:hover {
         color: #e5484d;
       }
       .abdm-media-list {
-        background: #262626;
-        border: 1px solid #000;
-        outline: 1px solid #404040;
-        border-radius: 6px;
+        background: var(--abdm-bg);
+        border: 1px solid var(--abdm-border);
+        border-radius: 5px;
+        box-shadow: var(--abdm-shadow);
         overflow: auto;
-        color: #e6e6e6;
-        font-size: 11px;
-        box-shadow: 0 8px 24px rgba(0,0,0,0.6);
-        margin-top: 4px;
+        font-size: 10px;
+        margin-top: 2px;
         display: none;
-        max-height: 50vh;
+        max-height: 40vh;
+        min-width: 170px;
       }
       .abdm-media-item {
-        padding: 8px 12px;
-        border-bottom: 1px solid #404040;
+        padding: 5px 8px;
+        border-bottom: 1px solid var(--abdm-border);
         cursor: pointer;
         display: flex;
         flex-direction: column;
-        align-items: start;
-        min-width: 180px;
-        transition: background 0.15s ease;
+        align-items: flex-start;
+        gap: 1px;
       }
       .abdm-media-item:last-child {
         border-bottom: none;
       }
       .abdm-media-item:hover {
-        background: #353535;
+        background: var(--abdm-hover);
       }
       .abdm-item-title {
         font-weight: 500;
-        color: #e6e6e6;
+        color: var(--abdm-text);
+        max-width: 240px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
       .abdm-item-details {
-        font-size: 10px;
-        color: #93939a;
+        font-size: 9px;
+        color: var(--abdm-muted);
+      }
+      .abdm-verification {
+        font-size: 8px;
+        margin-top: 1px;
+      }
+      .abdm-verification.verified {
+        color: var(--abdm-green);
+      }
+      .abdm-verification.unverified {
+        color: var(--abdm-amber);
+      }
+      .abdm-variant-toggle {
+        font-size: 9px;
+        color: var(--abdm-accent);
+        margin-top: 1px;
+        cursor: pointer;
+      }
+      .abdm-child-item {
+        padding-left: 18px;
+        background: var(--abdm-hover);
       }
     `
     wrapper.appendChild(styleEl)
 
-    // Create HTML content without inline style
     const contentHTML = `
-    <div class="abdm-media-header">
+    <div class="abdm-media-header" title="Drag to move · Click to expand">
+      <span class="abdm-drag-grip">⠿</span>
       <div class="appIcon">
         <img src="${iconUrl}" alt="App Icon"/>
       </div>
@@ -148,7 +264,7 @@ function createPopup() {
     </div>
     <div class="abdm-media-list"></div>
     `
-    
+
     const contentContainer = document.createElement("div")
     contentContainer.innerHTML = contentHTML
     while (contentContainer.firstChild) {
@@ -159,9 +275,13 @@ function createPopup() {
     const listContainer = wrapper.querySelector<HTMLDivElement>(".abdm-media-list")!
 
     header.addEventListener("click", (e) => {
-        if ((e.target as HTMLElement).classList.contains("abdm-media-close-btn")) return
+        if (header.dataset.justDragged === "true") return
+        if ((e.target as HTMLElement).closest(".abdm-media-close-btn")) return
         listVisible = !listVisible
         listContainer.style.display = listVisible ? "block" : "none"
+        // The list can grow past the viewport after expanding.
+        const rect = wrapper.getBoundingClientRect()
+        applyPosition(wrapper, rect.left, rect.top)
     })
 
     wrapper.querySelector<HTMLSpanElement>(".abdm-media-close-btn")!.onclick = () => {
@@ -170,7 +290,11 @@ function createPopup() {
         popupEl = null
     }
 
-    document.body.appendChild(wrapper)
+    makeDraggable(wrapper, header)
+
+    // document_start means body may not exist yet.
+    const parent = document.body ?? document.documentElement
+    parent.appendChild(wrapper)
     popupEl = wrapper
     return wrapper
 }
@@ -190,6 +314,77 @@ function getBiggestMediaPlayer() {
  */
 export function setItemClickListener(callback: (item: DownloadableMedia) => void) {
     onItemClick = callback
+}
+
+/** Forget a user dismissal when the page navigates (including SPA navigation). */
+export function resetForNavigation() {
+    dismissed = false
+    listVisible = false
+    popupEl?.remove()
+    popupEl = null
+    // Keep droppedPosition: the user's chosen spot is preserved across pages.
+}
+
+function createItemElement(item: DownloadableMedia, child = false): HTMLDivElement {
+    const el = document.createElement("div")
+    el.className = "abdm-media-item" + (child ? " abdm-child-item" : "")
+
+    const title = document.createElement("div")
+    title.className = "abdm-item-title"
+    title.textContent = item.displayName ?? "Unnamed media"
+    el.appendChild(title)
+
+    const details = [
+        item.duration,
+        item.size,
+        item.resolution,
+        item.bandwidth,
+        item.extension,
+    ].filter(Boolean).join(" · ")
+    const detailsEl = document.createElement("div")
+    detailsEl.className = "abdm-item-details"
+    detailsEl.textContent = details
+    el.appendChild(detailsEl)
+
+    if (item.protected || item.requiresYtDlp) {
+        const badge = document.createElement("div")
+        badge.className = "abdm-verification unverified"
+        badge.textContent = "Protected · via yt-dlp"
+        el.appendChild(badge)
+    } else if (item.verification) {
+        const badge = document.createElement("div")
+        badge.className = `abdm-verification ${item.verification}`
+        badge.textContent = item.verification === "verified" ? "Range verified" : "Unverified"
+        el.appendChild(badge)
+    }
+
+    el.onclick = (e) => {
+        e.stopPropagation()
+        onItemClick?.(item)
+    }
+
+    if (!child && item.variants?.length) {
+        const count = item.variantCount ?? item.variants.length + 1
+        const toggle = document.createElement("div")
+        toggle.className = "abdm-variant-toggle"
+        toggle.textContent = `▸ ${count} qualities`
+        const subList = document.createElement("div")
+        subList.className = "abdm-variant-list"
+        subList.style.display = "none"
+        for (const variant of item.variants) {
+            subList.appendChild(createItemElement(variant, true))
+        }
+        toggle.onclick = (e) => {
+            e.stopPropagation()
+            const opened = subList.style.display === "block"
+            subList.style.display = opened ? "none" : "block"
+            toggle.textContent = `${opened ? "▸" : "▾"} ${count} qualities`
+        }
+        el.appendChild(toggle)
+        el.appendChild(subList)
+    }
+
+    return el
 }
 
 /**
@@ -213,41 +408,21 @@ export function updatePopup(items: DownloadableMedia[]) {
     listContainer.innerHTML = ""
 
     for (const item of items) {
-        const el = document.createElement("div")
-        el.className = "abdm-media-item"
-
-        const title = item.displayName ?? "Unnamed media"
-        const details = [
-            item.duration,
-            item.size,
-            item.resolution,
-            item.bandwidth,
-            item.extension,
-        ].filter(Boolean).join(" · ")
-
-        el.innerHTML = `
-          <div class="abdm-item-title">${title}</div>
-          <div class="abdm-item-details">${details}</div>
-        `
-
-        el.onclick = () => {
-            onItemClick?.(item)
-        }
-
-        listContainer.appendChild(el)
+        listContainer.appendChild(createItemElement(item))
     }
+    listContainer.style.display = listVisible ? "block" : "none"
 
-    // Position near video/audio or fallback top-left
-    const media = getBiggestMediaPlayer()
-    if (media) {
-        const rect = media.getBoundingClientRect()
-        popup.style.position = "absolute" // near media
-        popup.style.top = `${Math.max(rect.top - popup.offsetHeight - 2 + window.scrollY, 2)}px`
-        popup.style.left = `${rect.left + window.scrollX}px`
+    if (droppedPosition) {
+        applyPosition(popup, droppedPosition.left, droppedPosition.top)
     } else {
-        popup.style.position = "fixed"
-        popup.style.top = "8px"
-        popup.style.left = "8px"
+        // Position near the biggest video/audio, viewport-relative (fixed).
+        const media = getBiggestMediaPlayer()
+        if (media) {
+            const rect = media.getBoundingClientRect()
+            applyPosition(popup, rect.left, rect.top - popup.offsetHeight - 4)
+        } else {
+            applyPosition(popup, 8, 8)
+        }
     }
 }
 
@@ -268,4 +443,6 @@ export function toggleList(
             listVisible = visible
     }
     listContainer.style.display = listVisible ? "block" : "none"
+    const rect = popupEl.getBoundingClientRect()
+    applyPosition(popupEl, rect.left, rect.top)
 }

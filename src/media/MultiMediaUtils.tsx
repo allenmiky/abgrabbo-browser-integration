@@ -9,11 +9,11 @@ const CONTENT_TYPE_TO_EXTENSION: Record<string, string> = {
     "video/x-flv": "flv",
     "video/mpeg": "mpeg",
 
-    // Streaming / segments
-    // "video/MP2T": "ts",      // HLS segments
-    // "application/vnd.apple.mpegurl": "m3u8", // HLS playlist
-    // "application/x-mpegURL": "m3u8",         // HLS playlist
-    // "video/mp2t": "ts",       // lowercase variant
+    // Streaming manifests
+    "application/vnd.apple.mpegurl": "m3u8",
+    "application/x-mpegurl": "m3u8",
+    "application/mpegurl": "m3u8",
+    "application/dash+xml": "mpd",
 
     // Audio
     "audio/mpeg": "mp3",

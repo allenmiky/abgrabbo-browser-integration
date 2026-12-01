@@ -2,6 +2,7 @@ import browser, {Runtime} from "webextension-polyfill";
 import {AppApiError, NetworkError} from "~/backend/BackendError";
 import {
     generateMessageId,
+    isMessageIdFromNative,
     isNativeMessagingMessage,
     NativeMessagingMessage,
     NativeMessagingMessageContent,
@@ -15,6 +16,10 @@ interface PendingRequest {
     readonly timeout: ReturnType<typeof setTimeout>;
 }
 
+export type NativeMessagingEventListener = (
+    message: NativeMessagingMessage,
+) => void;
+
 
 export class NativeMessagingTransport {
 
@@ -22,6 +27,8 @@ export class NativeMessagingTransport {
 
     private readonly pendingRequests =
         new Map<string, PendingRequest>();
+
+    private readonly eventListeners = new Set<NativeMessagingEventListener>();
 
     private connecting = false;
 
@@ -31,6 +38,11 @@ export class NativeMessagingTransport {
     ) {
     }
 
+
+    addEventListener(listener: NativeMessagingEventListener): () => void {
+        this.eventListeners.add(listener);
+        return () => this.eventListeners.delete(listener);
+    }
 
     connect(): void {
         if (this.port !== null || this.connecting) {
@@ -215,9 +227,17 @@ export class NativeMessagingTransport {
 
         const pendingRequest = this.pendingRequests.get(message.id);
         if (pendingRequest === undefined) {
-            // Native initiated event or unknown message.
-            // it's a good idea to add event handler here too.
-            console.log("Unhandled native message", message,);
+            if (isMessageIdFromNative(message.id)) {
+                for (const listener of this.eventListeners) {
+                    try {
+                        listener(message);
+                    } catch (e) {
+                        console.warn("Native event listener failed", e);
+                    }
+                }
+            } else {
+                console.log("Unhandled native message", message,);
+            }
             return;
         }
 

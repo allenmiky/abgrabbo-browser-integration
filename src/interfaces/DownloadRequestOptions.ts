@@ -3,6 +3,7 @@ import _ from "lodash"
 export interface DownloadRequestOptions {
     silentAdd: boolean
     silentStart: boolean
+    clientToken?: string
 }
 
 export const defaultDownloadRequestOptions: DownloadRequestOptions = {

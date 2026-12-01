@@ -163,5 +163,14 @@
   },
   "config_bypass_shortcut_description": {
     "message": "When auto-capture of download links is enabled, holding down the shortcut key and clicking on the download link uses the internal browser download method."
+  },
+  "browser_fallback_title": {
+    "message": "Grabbo download fallback"
+  },
+  "browser_fallback_started": {
+    "message": "The app failed twice, so the download was retried with the browser's own downloader."
+  },
+  "browser_fallback_failed": {
+    "message": "The browser fallback could not start the download."
   }
 }

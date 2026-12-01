@@ -19,6 +19,8 @@ export function getBaseManifest() {
         content_scripts: [{
             matches: ["*://*/*"],
             js: ["src/entrypoint/ContentScript.ts"],
+            // Be listening before media responses arrive during a (re)load.
+            run_at: "document_start",
         }],
         options_ui: {
             page: "src/entrypoint/OptionUi/index.html",
@@ -56,5 +58,8 @@ export function getCommonPermissions():ManifestPermissions[]{
         "downloads",
         "notifications",
         "nativeMessaging",
+        // Read the browser's current proxy so downloads use the same egress IP
+        // (needed for IP-bound signed CDN links). We never change these settings.
+        "proxy",
     ]
 }

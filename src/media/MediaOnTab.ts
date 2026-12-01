@@ -11,6 +11,7 @@ import {getContentDisposition, getContentLength, getContentType} from "~/utils/H
 import {getFileExtension, getFileFromUrl, getFileNameWithoutExtension} from "~/utils/URLUtils";
 import {getFileNameFromHeader} from "~/utils/ExtractFileNameFromHeader";
 import {MAX_HLS_PLAYLIST_SIZE} from "~/media/HLSUtils";
+import {isMediaCandidateByHeaders} from "~/media/MediaHeaderDetector";
 
 type MediaLinkToProcess = {
     pageIndex: number, // if this is not the same as current page index then we don't process it
@@ -27,6 +28,10 @@ type MediaLinkToProcess = {
     size?: number,
     myVariant?: Variant,
     isProcessed: boolean, // when it is processed
+    /** All variants of one HLS/DASH master playlist collapse into one row. */
+    groupKey?: string,
+    /** DASH manifest or DRM-protected stream: hand off to yt-dlp, never fake a direct download. */
+    requiresYtDlp?: boolean,
 }
 
 export interface OnMedialListUpdated {
@@ -44,6 +49,8 @@ function applyHeadersToProcessingItem(mediaToProcess: MediaLinkToProcess, reques
 
 export class MediaOnTab {
     private currentMediaToProcess: Record<string, MediaLinkToProcess> = {}
+    /** Normalized URL -> first-seen URL. Merges signed/tracking-param duplicates. */
+    private canonicalByKey: Record<string, string> = {}
     private isClosed = false
     private pageIndex = 0
 
@@ -70,9 +77,15 @@ export class MediaOnTab {
     reset() {
         this.pageIndex++
         this.currentMediaToProcess = {}
+        this.canonicalByKey = {}
     }
 
     getOrCreateProcessingMedia(uri: string) {
+        const key = normalizeMediaUrl(uri)
+        const canonical = this.canonicalByKey[key]
+        if (canonical && this.currentMediaToProcess[canonical]) {
+            return this.currentMediaToProcess[canonical]
+        }
         const current = this.currentMediaToProcess[uri]
         if (typeof current === "object") {
             return current;
@@ -84,6 +97,7 @@ export class MediaOnTab {
             isProcessed: false,
         };
         this.currentMediaToProcess[uri] = newObject;
+        this.canonicalByKey[key] = uri;
         return newObject
     }
 
@@ -139,6 +153,10 @@ export class MediaOnTab {
                 extension = MultiMediaUtils.getExtensionFromContentType(contentType)
             }
         }
+        if (!extension && isMediaCandidateByHeaders(responseHeaders)) {
+            // Signed/extension-less CDN URLs still need a usable filename.
+            extension = "mp4"
+        }
         if (!extension) {
             // no extension ignore it
             return
@@ -148,6 +166,11 @@ export class MediaOnTab {
             mediaToProcess.name = getFileNameWithoutExtension(filenameWithExtension)
         }
         mediaToProcess.size = getContentLength(responseHeaders) ?? undefined
+        // A bare .mpd is only a manifest, not playable media. Route it via yt-dlp.
+        const contentType = getContentType(responseHeaders)?.toLowerCase() ?? ""
+        if (contentType.includes("dash+xml") || extension === "mpd") {
+            mediaToProcess.requiresYtDlp = true
+        }
         this.onMediaProcessed(mediaToProcess)
     }
 
@@ -169,26 +192,29 @@ export class MediaOnTab {
             return
         }
         if (playlist.isMasterPlaylist) {
-            const playListEncrypted = HLSUtils.isPlayListEncrypted(playlist);
-            for (let variant of playlist.variants) {
-                const processingMedia = this.getOrCreateProcessingMedia(variant.uri);
-
-                if (playListEncrypted) {
-                    processingMedia.isEncrypted = true
-                    continue
-                }
-                processingMedia.myVariant = variant
-            }
+            const playListEncrypted = HLSUtils.isPlayListEncrypted(playlist)
             if (playListEncrypted) {
+                // Never present decrypted variants as real downloads: one
+                // "Protected" row that the popup routes through yt-dlp.
+                mediaToProcess.type = "hls"
+                mediaToProcess.fileExtension = "protected"
+                mediaToProcess.isEncrypted = true
+                this.onMediaProcessed(mediaToProcess)
                 return
             }
-            playlist.variants.forEach(variant => {
-                    const newRequest = run(() =>
-                        resolveVariantUrl(request, variant.uri)
-                    )
-                this.processHLS(newRequest.url, newRequest.headers)
-                }
-            )
+            const groupKey = normalizeMediaUrl(url)
+            for (const variant of playlist.variants) {
+                // Use the resolved URL for both metadata and fetching. Previously
+                // these were two different keys, so quality info was lost.
+                const newRequest = run(() => resolveVariantUrl(request, variant.uri))
+                const processingMedia = this.getOrCreateProcessingMedia(newRequest.url)
+                processingMedia.groupKey = groupKey
+                processingMedia.myVariant = variant
+            }
+            for (const variant of playlist.variants) {
+                const newRequest = run(() => resolveVariantUrl(request, variant.uri))
+                void this.processHLS(newRequest.url, newRequest.headers)
+            }
         } else {
             if (playlist.segments.length == 0) {
                 return // empty list?
@@ -228,7 +254,8 @@ export class MediaOnTab {
     }
 
     private isAlreadyProcessed(link: string) {
-        return this.currentMediaToProcess[link]?.isProcessed ?? false
+        const canonical = this.canonicalByKey[normalizeMediaUrl(link)] ?? link
+        return this.currentMediaToProcess[canonical]?.isProcessed ?? false
     }
 
     async getTab() {
@@ -260,26 +287,64 @@ export class MediaOnTab {
             // tab title is not defined
         }
 
-        const downloadableMediaList = _
+        const pageInfo = {
+            pageTitle: tabTitle,
+            pageUrlHash: shortSafeHash(tabUrl, 6),
+        }
+        type ListEntry = {
+            groupKey?: string
+            bandwidth: number
+            width: number
+            media: DownloadableMedia
+        }
+        const entries: ListEntry[] = _
             .entries(this.currentMediaToProcess)
-            .map(([_, value]) => {
-                return createDownloadableMedia(
-                    value,
-                    {
-                        pageTitle: tabTitle,
-                        pageUrlHash: shortSafeHash(tabUrl, 6),
-                    });
+            .map(([_, value]): ListEntry | null => {
+                const media = createDownloadableMedia(value, pageInfo)
+                if (!media) return null
+                return {
+                    groupKey: value.groupKey,
+                    bandwidth: value.bandwidth ?? 0,
+                    width: value.resolution?.width ?? 0,
+                    media,
+                }
             })
-            .filter(i => i != null)
+            .filter((e): e is ListEntry => e !== null)
+
+        const downloadableMediaList: DownloadableMedia[] = []
+        const groups = new Map<string, ListEntry[]>()
+        for (const entry of entries) {
+            if (!entry.groupKey) {
+                downloadableMediaList.push(entry.media)
+                continue
+            }
+            const group = groups.get(entry.groupKey) ?? []
+            group.push(entry)
+            groups.set(entry.groupKey, group)
+        }
+        for (const group of groups.values()) {
+            // Best quality is the primary row; the others remain selectable.
+            group.sort((a, b) => (b.bandwidth - a.bandwidth) || (b.width - a.width))
+            const best = group[0]
+            downloadableMediaList.push({
+                ...best.media,
+                variants: group.slice(1).map(e => e.media),
+                variantCount: group.length,
+            })
+        }
         this.onMediaListUpdated.onListUpdated(downloadableMediaList)
     }
 
 
 }
 
+export type MediaVerification = "verified" | "unverified"
+
 export type DownloadableMedia = {
     type: InterceptedMediaType,
     uri: string,
+    /** Set by the 1-byte Range probe in the background; undefined while pending. */
+    verification?: MediaVerification,
     requestHeaders?: Record<string, string>,
     displayName?: string
     suggestedFullName?: string,
@@ -288,6 +353,12 @@ export type DownloadableMedia = {
     resolution?: string,
     extension?: string,
     size?: string,
+    /** HLS/DASH qualities behind one row. Clicking a child downloads that quality. */
+    variants?: DownloadableMedia[],
+    variantCount?: number,
+    /** DRM/encrypted or manifest-only: use yt-dlp instead of a fake direct link. */
+    protected?: boolean,
+    requiresYtDlp?: boolean,
 }
 
 function createBandwidthString(bandwidth: number) {
@@ -313,19 +384,6 @@ function createDownloadableMedia(
         pageUrlHash: string
     },
 ): DownloadableMedia | null {
-    if (!mediaLinkToProcess.type) {
-        // console.log("media doesn't have type", {mediaLinkToProcess})
-        return null
-    }
-    if (mediaLinkToProcess.isEncrypted) {
-        // console.log("media is encrypted", {mediaLinkToProcess})
-        return null
-    }
-    if (!mediaLinkToProcess.fileExtension) {
-        // console.log("media has no file extension", {mediaLinkToProcess})
-        return null
-    }
-
     const mediaProps = []
     let name: string
     if (mediaLinkToProcess.name) {
@@ -335,6 +393,27 @@ function createDownloadableMedia(
         name = pageInfo.pageTitle
         mediaProps.push(pageInfo.pageTitle)
         mediaProps.push(pageInfo.pageUrlHash)
+    }
+
+    if (mediaLinkToProcess.isEncrypted) {
+        // Show it as Protected instead of silently dropping it. The popup sends
+        // this through yt-dlp, which can handle keys/cookies.
+        return {
+            uri: mediaLinkToProcess.link,
+            requestHeaders: mediaLinkToProcess.requestHeaders,
+            displayName: name,
+            suggestedFullName: `${name}-protected`,
+            type: mediaLinkToProcess.type ?? "hls",
+            extension: "protected",
+            protected: true,
+            requiresYtDlp: true,
+        }
+    }
+    if (!mediaLinkToProcess.type) {
+        return null
+    }
+    if (!mediaLinkToProcess.fileExtension) {
+        return null
     }
 
     let resolutionString: string | undefined
@@ -373,6 +452,7 @@ function createDownloadableMedia(
         size: sizeString,
         resolution: resolutionString,
         bandwidth: bandwidthString,
+        requiresYtDlp: mediaLinkToProcess.requiresYtDlp || undefined,
     }
 }
 
@@ -456,6 +536,36 @@ function resolveVariantUrl(
         return o
     } catch (e) {
         return new Request(variantUrl)
+    }
+}
+
+const TRACKING_QUERY_PARAMS = new Set([
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "fbclid", "gclid", "gbraid", "wbraid", "mc_cid", "mc_eid", "_ga",
+])
+
+/**
+ * Key used to merge the same media seen under slightly different URLs
+ * (tracking params, fragments, host casing). Signature/token params are kept:
+ * they are what distinguishes genuinely different signed URLs.
+ */
+function normalizeMediaUrl(url: string): string {
+    try {
+        const parsed = new URL(url, "http://dummy.base")
+        parsed.hash = ""
+        parsed.hostname = parsed.hostname.toLowerCase()
+        for (const key of Array.from(parsed.searchParams.keys())) {
+            if (TRACKING_QUERY_PARAMS.has(key.toLowerCase())) {
+                parsed.searchParams.delete(key)
+            }
+        }
+        parsed.searchParams.sort()
+        if (parsed.pathname.length > 1 && parsed.pathname.endsWith("/")) {
+            parsed.pathname = parsed.pathname.slice(0, -1)
+        }
+        return parsed.toString()
+    } catch (e) {
+        return url
     }
 }
 

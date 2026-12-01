@@ -2,13 +2,14 @@
 
 import { ProtocolWithReturn } from "webext-bridge";
 import {DownloadRequestHeaders, DownloadRequestItem} from "~/interfaces/DownloadRequestItem";
-import {DownloadableMedia} from "~/media/MediaOnTab";
+import {DetectedMediaMessage} from "~/message/DetectedMedia";
 import type {Runtime} from "webextension-polyfill";
 
 declare module "webext-bridge" {
     export interface ProtocolMap {
         add_download: ProtocolWithReturn<DownloadRequestItem[],boolean>;
-        downloadable_media_detected: DownloadableMedia[],
+        downloadable_media_detected: DetectedMediaMessage,
+        get_detected_media: ProtocolWithReturn<undefined, DetectedMediaMessage | null>,
         show_alert: string;
         show_log:string[];
         check_selected_text_for_links:null;

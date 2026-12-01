@@ -16,6 +16,8 @@ import {defineExtensionEntry} from "~/utils/DefineExtensionEntry";
 import ContentScriptEntryType from "~/utils/EntryPointTypes/ContentScript/ContentScriptEntryType";
 import type {DownloadableMedia} from "~/media/MediaOnTab";
 import {bootYtDlpPageDetection, YtDlpPageEntry} from "~/contentscripts/YtDlpPageDetector";
+import type {DetectedMediaMessage} from "~/message/DetectedMedia";
+import {bootDomMediaDetection} from "~/contentscripts/DomMediaDetector";
 
 const showPopupDelayed = debounce(500)
 
@@ -50,11 +52,19 @@ export default defineExtensionEntry()
             })
             const ytdlpPageUris = new Set<string>()
             let sniffedMedia: DownloadableMedia[] = []
+            let domMedia: DownloadableMedia[] = []
             let ytdlpPageMedia: DownloadableMedia | null = null
 
             const renderMediaPopup = () => {
-                const merged = [...sniffedMedia]
-                if (ytdlpPageMedia && !merged.some(i => i.uri === ytdlpPageMedia!.uri)) {
+                // Network-detected entries win: they carry headers + verification.
+                const seen = new Set<string>()
+                const merged: DownloadableMedia[] = []
+                for (const item of [...sniffedMedia, ...domMedia]) {
+                    if (seen.has(item.uri)) continue
+                    seen.add(item.uri)
+                    merged.push(item)
+                }
+                if (ytdlpPageMedia && !seen.has(ytdlpPageMedia.uri)) {
                     merged.unshift(ytdlpPageMedia)
                 }
                 MediaPopup.updatePopup(merged)
@@ -82,7 +92,9 @@ export default defineExtensionEntry()
 
             MediaPopup.setItemClickListener(async (media) => {
                 try {
-                    if (ytdlpPageUris.has(media.uri)) {
+                    if (ytdlpPageUris.has(media.uri) || media.protected || media.requiresYtDlp) {
+                        // Encrypted HLS and DASH manifests are not real direct
+                        // downloads: let yt-dlp resolve keys/quality instead.
                         await addYtDlpPageDownload(media.uri, media.displayName ?? null, location.href)
                         MediaPopup.toggleList(false)
                         return
@@ -106,7 +118,32 @@ export default defineExtensionEntry()
 
             if (Configs.getLatestConfig().popupEnabled) {
                 bootYtDlpPageDetection(applyYtDlpPageEntry)
+                bootDomMediaDetection((items) => {
+                    domMedia = items
+                    renderMediaPopup()
+                })
             }
+
+            let lastDetectedGeneration = -1
+            const applyDetectedMedia = (data: DetectedMediaMessage | DownloadableMedia[]) => {
+                const message: DetectedMediaMessage = Array.isArray(data)
+                    ? {generation: Number.MAX_SAFE_INTEGER, items: data}
+                    : data
+                if (message.generation < lastDetectedGeneration) {
+                    return
+                }
+                lastDetectedGeneration = message.generation
+                sniffedMedia = message.items ?? []
+                renderMediaPopup()
+            }
+
+            // SPA / back-forward navigation reuses this document instance.
+            window.addEventListener("popstate", () => {
+                sniffedMedia = []
+                lastDetectedGeneration = -1
+                applyYtDlpPageEntry(null)
+                MediaPopup.resetForNavigation()
+            })
 
             document.addEventListener("selectionchange", () => {
                 lastSelectionConsumed = true
@@ -165,9 +202,26 @@ export default defineExtensionEntry()
                 checkAndReportLinks()
             })
             onMessage(DefinedCommands.DOWNLOADABLE_MEDIA_DETECTED, (msg) => {
-                sniffedMedia = msg.data
-                renderMediaPopup()
+                applyDetectedMedia(msg.data as DetectedMediaMessage | DownloadableMedia[])
             })
+
+            // After a reload the background may have detected media before this
+            // listener existed. Ask for the last snapshot instead of losing it.
+            run(async () => {
+                try {
+                    const replay = await sendMessage(
+                        DefinedCommands.GET_DETECTED_MEDIA,
+                        undefined,
+                        "background",
+                    ) as DetectedMediaMessage | null
+                    if (replay) {
+                        applyDetectedMedia(replay)
+                    }
+                } catch (e) {
+                    // ignored: older background without replay support
+                }
+            })
+
         } catch (e) {
             console.log("failed to load ab-dm-extension", e)
             throw e
