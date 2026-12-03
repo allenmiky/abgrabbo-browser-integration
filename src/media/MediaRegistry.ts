@@ -7,6 +7,8 @@ import {sendMessage} from "webext-bridge/background";
 import * as HLSUtils from "~/media/HLSUtils"
 import {DefinedCommands} from "~/message/Commands";
 import {DetectedMediaMessage} from "~/message/DetectedMedia";
+import {mediaRequestLog} from "~/media/MediaRequestLog";
+import {clearManifestCache} from "~/media/ManifestFetcher";
 
 type TabMediaState = {
     mediaOnTab: MediaOnTab
@@ -28,9 +30,13 @@ export class MediaRegistry implements OnMediaInterceptedFromRequestListener {
         let state = this.tabsMap[tabId]
         if (!state) {
             state = {
-                mediaOnTab: new MediaOnTab(tabId, {
-                    onListUpdated: (list) => this.onListUpdated(tabId, list),
-                }),
+                mediaOnTab: new MediaOnTab(
+                    tabId,
+                    {
+                        onListUpdated: (list) => this.onListUpdated(tabId, list),
+                    },
+                    () => mediaRequestLog.get(tabId),
+                ),
                 list: [],
                 generation: 0,
                 navigationGeneration: 0,
@@ -72,6 +78,8 @@ export class MediaRegistry implements OnMediaInterceptedFromRequestListener {
         state.verificationByUrl = {}
         state.list = []
         state.mediaOnTab.reset()
+        mediaRequestLog.clear(tabId)
+        clearManifestCache()
     }
 
     boot() {
@@ -91,6 +99,8 @@ export class MediaRegistry implements OnMediaInterceptedFromRequestListener {
                 }
                 state.mediaOnTab.close()
                 delete this.tabsMap[tabId]
+                mediaRequestLog.clear(tabId)
+                clearManifestCache()
             }
         )
         // SPA / same-document navigation has no main_frame request.

@@ -1,5 +1,6 @@
 import {DownloadableMedia} from "~/media/MediaOnTab"
 import browser from "webextension-polyfill"
+import {isComposedDescendant, querySelectorAllDeep} from "~/utils/DomQuery"
 
 let popupEl: HTMLDivElement | null = null
 let popupShadow: ShadowRoot | null = null
@@ -10,6 +11,9 @@ let onItemClick: ((item: DownloadableMedia) => void) | undefined
 let droppedPosition: { left: number, top: number } | null = null
 let currentItems: DownloadableMedia[] = []
 let trackedMedia: HTMLElement | null = null
+let lastNotifiedMedia: HTMLElement | null = null
+let isUpdatingPopup = false
+let onActiveMediaChange: ((media: HTMLElement | null) => void) | undefined
 let resizeObserver: ResizeObserver | null = null
 let domObserver: MutationObserver | null = null
 let trackedEventsBound = false
@@ -75,11 +79,28 @@ function isRectVisibleInViewport(r: DOMRect): boolean {
     return r.right > 20 && r.left < window.innerWidth - 20 && r.bottom > 20 && r.top < window.innerHeight - 20
 }
 
-function getBiggestMediaPlayer(): HTMLElement | null {
+export function findAllMediaPlayers(): HTMLElement[] {
+    const players: HTMLElement[] = []
+    for (const el of querySelectorAllDeep<HTMLMediaElement>("video, audio", document, popupEl)) {
+        if (el instanceof HTMLVideoElement || el instanceof HTMLAudioElement) {
+            players.push(el)
+        }
+    }
+    for (const selector of ["shreddit-player", "shreddit-player-2"]) {
+        for (const host of querySelectorAllDeep<HTMLElement>(selector, document, popupEl)) {
+            if (!players.some(p => isComposedDescendant(host, p))) {
+                players.push(host)
+            }
+        }
+    }
+    return players
+}
+
+export function getBiggestMediaPlayer(): HTMLElement | null {
     let best: HTMLElement | null = null
     let bestArea = 0
 
-    for (const el of Array.from(document.querySelectorAll<HTMLMediaElement>("video, audio"))) {
+    for (const el of querySelectorAllDeep<HTMLMediaElement>("video, audio", document, popupEl)) {
         if (!(el instanceof HTMLVideoElement || el instanceof HTMLAudioElement)) continue
         try {
             const style = getComputedStyle(el)
@@ -101,13 +122,23 @@ function getBiggestMediaPlayer(): HTMLElement | null {
         }
     }
 
-    // YouTube embed before playback: <video> can sit off-screen while #movie_player holds the visible box.
-    if (!best && /^(?:www\.)?youtube(?:-nocookie)?\.com$/.test(location.hostname)) {
-        const player = document.querySelector<HTMLElement>("#movie_player")
-        if (player) {
-            const pr = player.getBoundingClientRect()
-            if (pr.width >= 180 && pr.height >= 100 && isRectVisibleInViewport(pr)) {
-                return player
+    // Fallback for Web-Component / closed Shadow-DOM players (Reddit shreddit-player, YouTube before play, etc.)
+    if (!best) {
+        const containerSelectors = [
+            "shreddit-player",
+            "shreddit-player-2",
+            ...( /^(?:www\.)?youtube(?:-nocookie)?\.com$/.test(location.hostname) ? ["#movie_player"] : [] ),
+        ]
+        for (const selector of containerSelectors) {
+            for (const player of querySelectorAllDeep<HTMLElement>(selector, document, popupEl)) {
+                const pr = player.getBoundingClientRect()
+                if (pr.width >= 180 && pr.height >= 100 && isRectVisibleInViewport(pr)) {
+                    const area = pr.width * pr.height
+                    if (area > bestArea) {
+                        bestArea = area
+                        best = player
+                    }
+                }
             }
         }
     }
@@ -117,7 +148,7 @@ function getBiggestMediaPlayer(): HTMLElement | null {
 
 function attachToLayer(wrapper: HTMLDivElement, media: HTMLElement | null) {
     const fs = document.fullscreenElement
-    if (fs && media && (fs === media || !fs.contains(media))) {
+    if (fs && media && (fs === media || !isComposedDescendant(fs, media))) {
         if (wrapper.hasAttribute("popover")) {
             try {
                 if (wrapper.matches(":popover-open")) (wrapper as any).hidePopover()
@@ -128,7 +159,7 @@ function attachToLayer(wrapper: HTMLDivElement, media: HTMLElement | null) {
         }
         return
     }
-    const parent = (fs && media && fs.contains(media)) ? fs : document.documentElement
+    const parent = (fs && media && isComposedDescendant(fs, media)) ? fs : document.documentElement
     if (wrapper.parentNode !== parent) {
         parent.appendChild(wrapper)
     }
@@ -246,7 +277,7 @@ function reposition() {
     } else {
         // If there is a video/audio element on the page that is currently scrolled out of view or hidden,
         // hide the pill until it comes into view instead of floating randomly on the screen.
-        const hasAnyMediaEl = document.querySelector("video, audio") !== null
+        const hasAnyMediaEl = querySelectorAllDeep("video, audio, shreddit-player, shreddit-player-2", document, popupEl).length > 0
         if (isSubframe() || hasAnyMediaEl) {
             applyHostStyles(popupEl, 0, 0, false)
             return
@@ -304,6 +335,14 @@ function bindMediaObserver(media: HTMLElement | null) {
             }
         }, {passive: true})
     }
+    if (!isUpdatingPopup && media !== lastNotifiedMedia) {
+        lastNotifiedMedia = media
+        queueMicrotask(() => onActiveMediaChange?.(media))
+    }
+}
+
+export function setActiveMediaChangeListener(callback: (media: HTMLElement | null) => void) {
+    onActiveMediaChange = callback
 }
 
 function ensureGlobalListeners() {
@@ -432,6 +471,12 @@ function getBestChipText(items: DownloadableMedia[]): string {
     if (items.length === 0) return ""
     if (items.length === 1) {
         const first = items[0]
+        if (first.pageFallback) return "PAGE"
+        if (first.protected) return "DRM"
+        if (first.manifestKind === "hls") return "HLS"
+        if (first.manifestKind === "dash") return "DASH"
+        if (first.isAudioOnly) return "AUDIO"
+        if (first.isVideoOnly) return "VIDEO"
         if (first.resolution) return first.resolution
         if (first.extension) return first.extension.toUpperCase()
     }
@@ -439,6 +484,12 @@ function getBestChipText(items: DownloadableMedia[]): string {
 }
 
 function getBadgeText(item: DownloadableMedia, index: number): string {
+    if (item.pageFallback) return "PAGE"
+    if (item.protected) return "DRM"
+    if (item.manifestKind === "hls") return "HLS"
+    if (item.manifestKind === "dash") return "DASH"
+    if (item.isAudioOnly) return "AUDIO"
+    if (item.isVideoOnly) return "VIDEO"
     if (item.resolution) return item.resolution
     if (item.extension) return item.extension.toUpperCase()
     return `#${index + 1}`
@@ -944,7 +995,7 @@ function createItemElement(item: DownloadableMedia, index: number, child = false
         item.bandwidth,
     ].filter(Boolean).join(" · ")
 
-    if (details || item.protected || item.requiresYtDlp || item.verification) {
+    if (details || item.protected || item.requiresYtDlp || item.verification || item.isAudioOnly || item.isVideoOnly) {
         const sub = document.createElement("div")
         sub.className = "row-sub"
         if (details) {
@@ -952,11 +1003,26 @@ function createItemElement(item: DownloadableMedia, index: number, child = false
             detSpan.textContent = details
             sub.appendChild(detSpan)
         }
-        if (item.protected || item.requiresYtDlp) {
+        if (item.protected) {
             const ver = document.createElement("span")
             ver.className = "row-ver unverified"
-            ver.textContent = "via yt-dlp"
+            ver.textContent = "protected · via yt-dlp"
             sub.appendChild(ver)
+        } else if (item.requiresYtDlp) {
+            const ver = document.createElement("span")
+            ver.className = "row-ver unverified"
+            ver.textContent = item.pageFallback ? "via yt-dlp (full page)" : "via yt-dlp"
+            sub.appendChild(ver)
+        } else if (item.isAudioOnly) {
+            const hint = document.createElement("span")
+            hint.className = "row-ver unverified"
+            hint.textContent = "audio only"
+            sub.appendChild(hint)
+        } else if (item.isVideoOnly) {
+            const hint = document.createElement("span")
+            hint.className = "row-ver unverified"
+            hint.textContent = "video only (no sound)"
+            sub.appendChild(hint)
         } else if (item.verification) {
             const ver = document.createElement("span")
             ver.className = `row-ver ${item.verification}`
@@ -1033,32 +1099,38 @@ export function updatePopup(items: DownloadableMedia[]) {
         return
     }
 
-    createPopup()
-    const shadow = popupShadow
-    if (!shadow) return
+    isUpdatingPopup = true
+    try {
+        createPopup()
+        const shadow = popupShadow
+        if (!shadow) return
 
-    const light = !isPageDark()
-    shadow.querySelector<HTMLDivElement>(".pill")?.classList.toggle("light", light)
-    shadow.querySelector<HTMLDivElement>(".menu")?.classList.toggle("light", light)
+        const light = !isPageDark()
+        shadow.querySelector<HTMLDivElement>(".pill")?.classList.toggle("light", light)
+        shadow.querySelector<HTMLDivElement>(".menu")?.classList.toggle("light", light)
 
-    const chipEl = shadow.querySelector<HTMLSpanElement>(".chip")
-    if (chipEl) chipEl.textContent = getBestChipText(currentItems)
+        const chipEl = shadow.querySelector<HTMLSpanElement>(".chip")
+        if (chipEl) chipEl.textContent = getBestChipText(currentItems)
 
-    const mhTitle = shadow.querySelector<HTMLSpanElement>(".mh .t")
-    const mhSub = shadow.querySelector<HTMLSpanElement>(".mh .s")
-    if (mhTitle) mhTitle.textContent = document.title?.trim() || currentItems[0]?.displayName || "Detected Media"
-    if (mhSub) mhSub.textContent = `${currentItems.length} item${currentItems.length === 1 ? "" : "s"} · ${location.hostname || "page"}`
+        const mhTitle = shadow.querySelector<HTMLSpanElement>(".mh .t")
+        const mhSub = shadow.querySelector<HTMLSpanElement>(".mh .s")
+        if (mhTitle) mhTitle.textContent = currentItems[0]?.displayName || document.title?.trim() || "Detected Media"
+        if (mhSub) mhSub.textContent = `${currentItems.length} item${currentItems.length === 1 ? "" : "s"} · ${location.hostname || "page"}`
 
-    const rows = shadow.querySelector<HTMLDivElement>(".rows")!
-    rows.innerHTML = ""
-    currentItems.forEach((item, idx) => {
-        rows.appendChild(createItemElement(item, idx))
-    })
+        const rows = shadow.querySelector<HTMLDivElement>(".rows")!
+        rows.innerHTML = ""
+        currentItems.forEach((item, idx) => {
+            rows.appendChild(createItemElement(item, idx))
+        })
 
-    syncHomeButton()
-    setMenuVisible(listVisible)
-    reposition()
-    wakePill()
+        syncHomeButton()
+        setMenuVisible(listVisible)
+        reposition()
+        lastNotifiedMedia = trackedMedia
+        wakePill()
+    } finally {
+        isUpdatingPopup = false
+    }
 }
 
 export function toggleList(visible?: boolean) {

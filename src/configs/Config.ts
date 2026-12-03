@@ -80,6 +80,7 @@ const ConfigType = z.object({
         return "Delete"
     }),
     apiKey: z.string().catch(""),
+    devMode: z.boolean().catch(false),
 })
 
 export type Config = z.infer<typeof ConfigType>

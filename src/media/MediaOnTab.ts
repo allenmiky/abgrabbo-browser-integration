@@ -1,6 +1,5 @@
 import browser from "webextension-polyfill";
 import {InterceptedMediaResult, InterceptedMediaType} from "~/linkgrabber/LinkGrabberResponse";
-import {inRange} from "~/utils/NumberUtils";
 import {run} from "~/utils/ScopeFunctions";
 import {Resolution, Variant} from "hls-parser/types";
 import * as HLSUtils from "~/media/HLSUtils";
@@ -10,8 +9,21 @@ import HLS from "hls-parser"
 import {getContentDisposition, getContentLength, getContentType} from "~/utils/HeaderUtils";
 import {getFileExtension, getFileFromUrl, getFileNameWithoutExtension} from "~/utils/URLUtils";
 import {getFileNameFromHeader} from "~/utils/ExtractFileNameFromHeader";
-import {MAX_HLS_PLAYLIST_SIZE} from "~/media/HLSUtils";
-import {isManifestUrl, isMediaCandidateByHeaders} from "~/media/MediaHeaderDetector";
+import {isMediaCandidateByHeaders} from "~/media/MediaHeaderDetector";
+import {
+    getUrlMediaHint,
+    isAudioExtension,
+    isManifestExtension,
+    isVideoExtension,
+    mediaKindFromContentType,
+} from "~/media/MediaUrlHints";
+import {ManifestClassification} from "~/media/ManifestClassifier";
+import {fetchManifestClassification} from "~/media/ManifestFetcher";
+import {
+    findMasterCandidates,
+    MediaRequestLogEntry,
+} from "~/media/MediaRequestLog";
+import {getLatestConfig} from "~/configs/Config";
 
 type MediaLinkToProcess = {
     pageIndex: number, // if this is not the same as current page index then we don't process it
@@ -21,17 +33,26 @@ type MediaLinkToProcess = {
     framerate?: number,
     bandwidth?: number,
     name?: string,
+    /** True when `name` came from an explicit Content-Disposition header. */
+    hasExplicitFileName?: boolean,
     fileExtension?: string,
     type?: InterceptedMediaType,
+    detectedAt?: number,
     isEncrypted?: boolean,
     duration?: number,
     size?: number,
     myVariant?: Variant,
     isProcessed: boolean, // when it is processed
+    /** Video vs audio, inferred from Content-Type, URL hints and manifest contents. */
+    mediaKind?: "video" | "audio",
     /** All variants of one HLS/DASH master playlist collapse into one row. */
     groupKey?: string,
     /** DASH manifest or DRM-protected stream: hand off to yt-dlp, never fake a direct download. */
     requiresYtDlp?: boolean,
+    /** A variant that was superseded by a content-verified master playlist. */
+    hidden?: boolean,
+    /** Content-based classification, kept for labels and the debug log. */
+    classification?: ManifestClassification,
 }
 
 export interface OnMedialListUpdated {
@@ -47,16 +68,31 @@ function applyHeadersToProcessingItem(mediaToProcess: MediaLinkToProcess, reques
     return headersRecord
 }
 
+function debugLog(...args: unknown[]) {
+    // Dev-mode diagnostics: explains why a URL was accepted, downgraded or
+    // rejected. Kept on console.debug so it stays out of normal consoles.
+    try {
+        const config = getLatestConfig()
+        if (!config.devMode) return
+        console.debug("grabbo:media", ...args)
+    } catch (e) {
+        // ignored
+    }
+}
+
 export class MediaOnTab {
     private currentMediaToProcess: Record<string, MediaLinkToProcess> = {}
     /** Normalized URL -> first-seen URL. Merges signed/tracking-param duplicates. */
     private canonicalByKey: Record<string, string> = {}
+    /** Variant URLs that belong to a content-verified master playlist. */
+    private variantUrls = new Set<string>()
     private isClosed = false
     private pageIndex = 0
 
     public constructor(
         public tabId: number,
-        private onMediaListUpdated: OnMedialListUpdated
+        private onMediaListUpdated: OnMedialListUpdated,
+        private requestLog: () => readonly MediaRequestLogEntry[] = () => [],
     ) {
     }
 
@@ -78,6 +114,7 @@ export class MediaOnTab {
         this.pageIndex++
         this.currentMediaToProcess = {}
         this.canonicalByKey = {}
+        this.variantUrls = new Set()
     }
 
     getOrCreateProcessingMedia(uri: string) {
@@ -95,6 +132,7 @@ export class MediaOnTab {
             link: uri,
             pageIndex: this.pageIndex,
             isProcessed: false,
+            detectedAt: Date.now(),
         };
         this.currentMediaToProcess[uri] = newObject;
         this.canonicalByKey[key] = uri;
@@ -112,7 +150,8 @@ export class MediaOnTab {
             case "hls":
                 await this.processHLS(
                     mediaResult.url,
-                    mediaResult.requestHeaders
+                    mediaResult.requestHeaders,
+                    mediaResult.responseHeaders,
                 )
                 break
             case "http":
@@ -135,23 +174,39 @@ export class MediaOnTab {
         mediaToProcess.isProcessed = true;
         mediaToProcess.type = "http"
         applyHeadersToProcessingItem(mediaToProcess, requestHeaders)
+        const urlHint = getUrlMediaHint(url)
         let filenameWithExtension: string | null = null;
         let extension: string | null = null;
-        const manifestKind = isManifestUrl(url)
+        const manifestKind = urlHint.manifest
         const contentDisposition = getContentDisposition(responseHeaders);
+        let fromHeader = false
         if (contentDisposition) {
             filenameWithExtension = getFileNameFromHeader(contentDisposition)
+            fromHeader = Boolean(filenameWithExtension)
         }
         if (!filenameWithExtension) {
             filenameWithExtension = getFileFromUrl(url)
         }
         if (filenameWithExtension) {
-            extension = getFileExtension(filenameWithExtension)
+            const nameExtension = getFileExtension(filenameWithExtension).toLowerCase()
+            if (isVideoExtension(nameExtension)
+                || isAudioExtension(nameExtension)
+                || isManifestExtension(nameExtension)) {
+                extension = nameExtension
+            }
         }
-        // The URL is the authoritative signal for a DASH manifest. A CDN may
-        // label it application/xml or send a generic Content-Disposition name.
+        // The URL is often the only reliable signal: signed CDN URLs may have
+        // no extension, and Content-Disposition may carry a generic name.
+        if (!extension && urlHint.extension
+            && (isVideoExtension(urlHint.extension)
+                || isAudioExtension(urlHint.extension)
+                || isManifestExtension(urlHint.extension))) {
+            extension = urlHint.extension
+        }
         if (manifestKind === "dash") {
             extension = "mpd"
+        } else if (manifestKind === "hls") {
+            extension = "m3u8"
         }
         if (!extension) {
             const contentType = getContentType(responseHeaders)
@@ -159,99 +214,288 @@ export class MediaOnTab {
                 extension = MultiMediaUtils.getExtensionFromContentType(contentType)
             }
         }
-        if (!extension && isMediaCandidateByHeaders(responseHeaders)) {
+        if (!extension && isMediaCandidateByHeaders(responseHeaders, url)) {
             // Signed/extension-less CDN URLs still need a usable filename.
-            extension = "mp4"
+            extension = urlHint.kind === "audio" ? "m4a" : "mp4"
         }
         if (!extension) {
-            // no extension ignore it
+            debugLog("drop http", url, "no usable extension/content type")
             return
         }
         mediaToProcess.fileExtension = extension
         if (filenameWithExtension) {
             mediaToProcess.name = getFileNameWithoutExtension(filenameWithExtension)
+            mediaToProcess.hasExplicitFileName = fromHeader || undefined
         }
         mediaToProcess.size = getContentLength(responseHeaders) ?? undefined
-        // A bare .mpd is only a manifest, not playable media. Route it via yt-dlp.
         const contentType = getContentType(responseHeaders)?.toLowerCase() ?? ""
+        const kindFromHeaders = mediaKindFromContentType(contentType)
+        if (kindFromHeaders) {
+            mediaToProcess.mediaKind = kindFromHeaders
+        } else if (urlHint.kind === "video" || urlHint.kind === "audio") {
+            mediaToProcess.mediaKind = urlHint.kind
+        }
+        // A bare .mpd is only a manifest, not playable media. Route it via yt-dlp.
         if (manifestKind === "dash" || contentType.includes("dash+xml") || extension === "mpd") {
             mediaToProcess.requiresYtDlp = true
+            // The manifest lists its own audio/video adaptation sets, so we can
+            // classify it by content instead of guessing from the URL.
+            const fetched = await fetchManifestClassification(
+                url,
+                headersToRecord(requestHeaders),
+            )
+            if (fetched) {
+                this.applyClassification(mediaToProcess, fetched.classification)
+                debugLog("DASH manifest", url, fetched.classification.reason, "kind:", fetched.classification.trackKind, fetched.classification.encrypted ? "DRM" : "clear")
+            } else {
+                debugLog("DASH manifest fetch failed, will use yt-dlp fallback", url)
+            }
+        } else if (manifestKind === "hls" || contentType.includes("mpegurl") || extension === "m3u8") {
+            // This is an HLS manifest that wasn't caught by the HLS webRequest filter
+            // (e.g. different resourceType). Delegate to processHLS for proper classification.
+            mediaToProcess.requiresYtDlp = true
+            await this.processHLS(url, requestHeaders, responseHeaders)
+            return
         }
+        debugLog("direct http media", url, "extension:", extension, "mediaKind:", mediaToProcess.mediaKind)
         this.onMediaProcessed(mediaToProcess)
     }
 
-    private async processHLS(url: string, requestHeaders: Headers) {
+    private async processHLS(
+        url: string,
+        requestHeaders: Headers,
+        responseHeaders?: Headers,
+    ) {
         const mediaToProcess = this.getOrCreateProcessingMedia(url);
         if (mediaToProcess.isProcessed) {
             return
         }
+        if (this.variantUrls.has(normalizeMediaUrl(url))) {
+            // This URL is one of the child renditions of a master we already
+            // surfaced. Never show it as a separate "video".
+            mediaToProcess.isProcessed = true
+            mediaToProcess.hidden = true
+            debugLog("hide variant", url, "already part of a verified master")
+            return
+        }
         mediaToProcess.isProcessed = true // even if it fails!
-        const request = new Request(url, {
-            headers: requestHeaders
-        });
-        const content = await fetchHSLText(request)
-        if (content == null) {
+
+        const fetched = await fetchManifestClassification(
+            url,
+            headersToRecord(requestHeaders),
+        )
+        if (!fetched) {
+            debugLog("HLS fetch failed, fallback via yt-dlp", url, "reason: fetch returned null (network error, CORS, timeout, or non-2xx)")
             this.publishHlsFallback(mediaToProcess, url, requestHeaders)
             return
         }
-        const playlist = this.parseHLS(content)
-        if (playlist == null) {
-            this.publishHlsFallback(mediaToProcess, url, requestHeaders)
+        const classification = fetched.classification
+        mediaToProcess.classification = classification
+        const urlHint = getUrlMediaHint(url)
+        const headerKind = responseHeaders
+            ? mediaKindFromContentType(getContentType(responseHeaders) ?? "")
+            : null
+        const hintedKind = headerKind
+            ?? (urlHint.kind === "video" || urlHint.kind === "audio" ? urlHint.kind : null)
+
+        if (classification.container === "dash") {
+            this.publishDashManifest(mediaToProcess, url, requestHeaders, classification)
             return
         }
-        if (playlist.isMasterPlaylist) {
-            const playListEncrypted = HLSUtils.isPlayListEncrypted(playlist)
-            if (playListEncrypted) {
-                // Never present decrypted variants as real downloads: one
-                // "Protected" row that the popup routes through yt-dlp.
-                mediaToProcess.type = "hls"
-                mediaToProcess.fileExtension = "protected"
-                mediaToProcess.isEncrypted = true
-                this.onMediaProcessed(mediaToProcess)
-                return
-            }
-            const groupKey = normalizeMediaUrl(url)
-            for (const variant of playlist.variants) {
-                // Use the resolved URL for both metadata and fetching. Previously
-                // these were two different keys, so quality info was lost.
-                const newRequest = run(() => resolveVariantUrl(request, variant.uri))
-                const processingMedia = this.getOrCreateProcessingMedia(newRequest.url)
-                processingMedia.groupKey = groupKey
-                processingMedia.myVariant = variant
-            }
-            for (const variant of playlist.variants) {
-                const newRequest = run(() => resolveVariantUrl(request, variant.uri))
-                void this.processHLS(newRequest.url, newRequest.headers)
-            }
-            if (playlist.variants.length === 0) {
-                this.publishHlsFallback(mediaToProcess, url, requestHeaders)
-            }
-        } else {
-            if (playlist.segments.length == 0) {
-                this.publishHlsFallback(mediaToProcess, url, requestHeaders)
-                return
-            }
-            const filename = getFileFromUrl(playlist.segments[0].uri)
-            const extension = filename && getFileExtension(filename)
-            if (extension !== "ts") {
-                // Keep the manifest visible and let yt-dlp/ffmpeg handle fMP4
-                // (.m4s), extensionless, and other segment layouts.
-                this.publishHlsFallback(mediaToProcess, url, requestHeaders)
-                return
-            }
-            mediaToProcess.fileExtension = extension
-            mediaToProcess.type = "hls"
-            mediaToProcess.link = request.url
-            mediaToProcess.duration = _.sumBy(
-                playlist.segments, value => value.duration
+
+        if (classification.kind === "master") {
+            this.publishHlsMaster(
+                mediaToProcess,
+                url,
+                requestHeaders,
+                classification,
+                fetched.text,
             )
-            mediaToProcess.bandwidth = mediaToProcess.myVariant?.bandwidth
-            mediaToProcess.resolution = mediaToProcess.myVariant?.resolution
-            mediaToProcess.framerate = mediaToProcess.myVariant?.frameRate
-            mediaToProcess.isEncrypted = mediaToProcess.isEncrypted || HLSUtils.isMediaPlayListEncrypted(playlist)
-            // it only needed for media playlist
-            applyHeadersToProcessingItem(mediaToProcess, requestHeaders)
-            this.onMediaProcessed(mediaToProcess)
+            return
+        }
+
+        const playlist = this.parseHLS(fetched.text)
+        if (playlist == null) {
+            debugLog("HLS parse failed, fallback via yt-dlp", url, "reason: hls-parser could not parse manifest text")
+            this.publishHlsFallback(mediaToProcess, url, requestHeaders)
+            return
+        }
+
+        // A standalone media playlist may still be the audio (or video) rendition
+        // of a master that another request already announced. Look for it before
+        // presenting a single-track row.
+        const looksLikeVariant = hintedKind === "audio"
+            || (hintedKind == null && urlHint.extension == null)
+        const master = await this.findMasterForVariant(
+            url,
+            requestHeaders,
+            looksLikeVariant,
+        )
+        if (master) {
+            debugLog("resolved master for variant", url, "->", master.url, "reason: found and content-verified master in request log or guessed names")
+            this.variantUrls.add(normalizeMediaUrl(url))
+            mediaToProcess.hidden = true
+            await this.processHLS(master.url, requestHeaders, responseHeaders)
+            return
+        }
+
+        debugLog("publishing standalone media playlist", url, "kind:", classification.kind, "trackKind:", classification.trackKind, "reason: no master found, treating as single-track variant")
+        this.publishHlsMedia(
+            mediaToProcess,
+            url,
+            requestHeaders,
+            playlist,
+            hintedKind ?? classification.trackKind,
+        )
+    }
+
+    private publishHlsMaster(
+        media: MediaLinkToProcess,
+        url: string,
+        requestHeaders: Headers,
+        classification: ManifestClassification,
+        text: string,
+    ) {
+        const kind = classification.audioOnly
+            ? "audio"
+            : classification.videoOnly
+                ? "video"
+                : classification.trackKind === "audio"
+                    ? "audio"
+                    : "video"
+        media.link = url
+        media.type = "hls"
+        media.fileExtension = kind === "audio" ? "m4a" : "mp4"
+        media.mediaKind = kind
+        media.isEncrypted = classification.encrypted
+        media.requiresYtDlp = true
+        applyHeadersToProcessingItem(media, requestHeaders)
+        // The variants of this master must never appear as separate rows. yt-dlp
+        // re-resolves them from the master and merges audio+video when needed.
+        const variantUris = extractVariantUris(url, text)
+        const normalizedVariants = new Set(variantUris.map(normalizeMediaUrl))
+        variantUris.forEach(uri => this.variantUrls.add(normalizeMediaUrl(uri)))
+        // If a variant was published before its master appeared, retire it now.
+        for (const value of Object.values(this.currentMediaToProcess)) {
+            if (value === media) continue
+            if (normalizedVariants.has(normalizeMediaUrl(value.link))) {
+                value.hidden = true
+                debugLog("hide variant", value.link, "reason: variant of newly-discovered master", url)
+            }
+        }
+        debugLog(
+            "master", url,
+            classification.reason,
+            kind,
+            classification.encrypted ? "DRM" : "clear",
+            "variants found:", variantUris.length,
+        )
+        this.onMediaProcessed(media)
+    }
+
+    private publishDashManifest(
+        media: MediaLinkToProcess,
+        url: string,
+        requestHeaders: Headers,
+        classification: ManifestClassification,
+    ) {
+        const kind = classification.audioOnly ? "audio" : "video"
+        media.link = url
+        media.type = "http"
+        media.fileExtension = kind === "audio" ? "m4a" : "mp4"
+        media.mediaKind = kind
+        media.isEncrypted = classification.encrypted
+        media.requiresYtDlp = true
+        applyHeadersToProcessingItem(media, requestHeaders)
+        debugLog(
+            "DASH manifest", url,
+            classification.reason,
+            kind,
+            classification.encrypted ? "DRM" : "clear",
+        )
+        this.onMediaProcessed(media)
+    }
+
+    private publishHlsMedia(
+        media: MediaLinkToProcess,
+        url: string,
+        requestHeaders: Headers,
+        playlist: HLS.MediaPlaylist,
+        hintedKind: "video" | "audio" | "unknown" | null,
+    ) {
+        if (playlist.segments.length == 0) {
+            debugLog("media playlist empty, fallback via yt-dlp", url, "reason: no segments in playlist")
+            this.publishHlsFallback(media, url, requestHeaders)
+            return
+        }
+        const kind = hintedKind === "audio" || hintedKind === "video"
+            ? hintedKind
+            : inferPlaylistKind(playlist)
+        media.mediaKind = kind ?? undefined
+        const filename = getFileFromUrl(playlist.segments[0].uri)
+        const extension = filename && getFileExtension(filename)
+        if (extension !== "ts") {
+            // Keep the manifest visible and let yt-dlp/ffmpeg handle fMP4
+            // (.m4s), extensionless, and other segment layouts.
+            debugLog("media playlist non-ts segments, fallback via yt-dlp", url, "segment extension:", extension)
+            this.publishHlsFallback(media, url, requestHeaders)
+            return
+        }
+        media.fileExtension = extension
+        media.type = "hls"
+        media.link = url
+        media.duration = _.sumBy(playlist.segments, value => value.duration)
+        media.bandwidth = media.myVariant?.bandwidth
+        media.resolution = media.myVariant?.resolution
+        media.framerate = media.myVariant?.frameRate
+        media.isEncrypted = media.isEncrypted || HLSUtils.isMediaPlayListEncrypted(playlist)
+        applyHeadersToProcessingItem(media, requestHeaders)
+        debugLog("media playlist", url, kind, media.isEncrypted ? "encrypted" : "clear", "segments:", playlist.segments.length, "duration:", media.duration)
+        this.onMediaProcessed(media)
+    }
+
+    private async findMasterForVariant(
+        url: string,
+        requestHeaders: Headers,
+        looksLikeVariant: boolean,
+    ): Promise<{ url: string } | null> {
+        const candidates = findMasterCandidates(url, this.requestLog())
+            // Never fetch the same variant back as its own master.
+            .filter(candidate => normalizeMediaUrl(candidate.url) !== normalizeMediaUrl(url))
+        const hasRequestLogCandidate = candidates.some(c => c.source === "request-log")
+        if (!looksLikeVariant && !hasRequestLogCandidate) {
+            return null
+        }
+        let attempts = 0
+        for (const candidate of candidates) {
+            if (attempts >= 10) break
+            if (this.variantUrls.has(normalizeMediaUrl(candidate.url))) continue
+            attempts++
+            const fetched = await fetchManifestClassification(
+                candidate.url,
+                headersToRecord(requestHeaders),
+            )
+            if (!fetched) continue
+            if (fetched.classification.container === "hls"
+                && fetched.classification.kind === "master") {
+                return {url: candidate.url}
+            }
+        }
+        return null
+    }
+
+    private applyClassification(
+        media: MediaLinkToProcess,
+        classification: ManifestClassification,
+    ) {
+        media.classification = classification
+        media.isEncrypted = classification.encrypted || media.isEncrypted
+        if (classification.audioOnly) {
+            media.mediaKind = "audio"
+        } else if (classification.videoOnly) {
+            media.mediaKind = "video"
+        } else if (classification.trackKind !== "unknown") {
+            media.mediaKind = classification.trackKind
         }
     }
 
@@ -262,9 +506,10 @@ export class MediaOnTab {
     ) {
         media.link = url
         media.type = "hls"
-        media.fileExtension = "m3u8"
+        media.fileExtension = media.mediaKind === "audio" ? "m4a" : "mp4"
         media.requiresYtDlp = true
         applyHeadersToProcessingItem(media, requestHeaders)
+        debugLog("HLS fallback (yt-dlp)", url, "mediaKind:", media.mediaKind, "reason: could not verify as direct playable HLS or master")
         this.onMediaProcessed(media)
     }
 
@@ -308,15 +553,15 @@ export class MediaOnTab {
         if (!tab) {
             return
         }
-        const tabTitle = tab.title
+        const tabTitle = tab.title?.trim() ?? ""
         const tabUrl = tab.url
-        if (!tabTitle || !tabUrl) {
+        if (!tabUrl) {
             return
-            // tab title is not defined
         }
 
         const pageInfo = {
             pageTitle: tabTitle,
+            pageUrl: tabUrl,
             pageUrlHash: shortSafeHash(tabUrl, 6),
         }
         type ListEntry = {
@@ -327,6 +572,7 @@ export class MediaOnTab {
         }
         const entries: ListEntry[] = _
             .entries(this.currentMediaToProcess)
+            .filter(([_, value]) => !value.hidden)
             .map(([_, value]): ListEntry | null => {
                 const media = createDownloadableMedia(value, pageInfo)
                 if (!media) return null
@@ -381,6 +627,23 @@ export type DownloadableMedia = {
     resolution?: string,
     extension?: string,
     size?: string,
+    /** Video vs audio, used for the "audio only" hint and page fallback logic. */
+    mediaKind?: "video" | "audio",
+    /** Epoch ms when background first detected this stream in the tab. */
+    detectedAt?: number,
+    /** Top-level tab title and URL for naming inside iframes. */
+    pageTitle?: string,
+    pageUrl?: string,
+    /** Extracted filename (without path) from Content-Disposition or URL. */
+    fileName?: string,
+    hasExplicitFileName?: boolean,
+    isAudioOnly?: boolean,
+    /** A single video track that has no audio rendition. */
+    isVideoOnly?: boolean,
+    /** HLS or DASH container, used for the popup label. */
+    manifestKind?: "hls" | "dash",
+    /** Page-level yt-dlp fallback row (blob/MSE video that has no direct URL). */
+    pageFallback?: boolean,
     /** HLS/DASH qualities behind one row. Clicking a child downloads that quality. */
     variants?: DownloadableMedia[],
     variantCount?: number,
@@ -409,6 +672,7 @@ function createDownloadableMedia(
     mediaLinkToProcess: MediaLinkToProcess,
     pageInfo: {
         pageTitle: string
+        pageUrl: string
         pageUrlHash: string
     },
 ): DownloadableMedia | null {
@@ -418,21 +682,32 @@ function createDownloadableMedia(
         name = mediaLinkToProcess.name
         mediaProps.push(name)
     } else {
-        name = pageInfo.pageTitle
-        mediaProps.push(pageInfo.pageTitle)
+        name = pageInfo.pageTitle || "Video"
+        mediaProps.push(name)
         mediaProps.push(pageInfo.pageUrlHash)
     }
 
     if (mediaLinkToProcess.isEncrypted) {
         // Show it as Protected instead of silently dropping it. The popup sends
-        // this through yt-dlp, which can handle keys/cookies.
+        // this through yt-dlp, which can work with cookies.
         return {
             uri: mediaLinkToProcess.link,
             requestHeaders: mediaLinkToProcess.requestHeaders,
             displayName: name,
-            suggestedFullName: `${name}-protected`,
+            suggestedFullName: `${name}-protected.${mediaLinkToProcess.fileExtension ?? "mp4"}`,
+            pageTitle: pageInfo.pageTitle || undefined,
+            pageUrl: pageInfo.pageUrl,
+            fileName: mediaLinkToProcess.name,
+            hasExplicitFileName: mediaLinkToProcess.hasExplicitFileName,
             type: mediaLinkToProcess.type ?? "hls",
-            extension: "protected",
+            extension: mediaLinkToProcess.fileExtension ?? "mp4",
+            mediaKind: mediaLinkToProcess.mediaKind,
+            detectedAt: mediaLinkToProcess.detectedAt,
+            isAudioOnly: mediaLinkToProcess.mediaKind === "audio" || undefined,
+            isVideoOnly: mediaLinkToProcess.classification?.videoOnly || undefined,
+            manifestKind: mediaLinkToProcess.classification?.container === "dash"
+                ? "dash"
+                : mediaLinkToProcess.classification?.container === "hls" ? "hls" : undefined,
             protected: true,
             requiresYtDlp: true,
         }
@@ -457,18 +732,25 @@ function createDownloadableMedia(
         )
     }
 
-    let durationString: string | undefined = undefined
+    let durationString: string | undefined = undefined;
     if (typeof mediaLinkToProcess.duration == "number") {
         durationString = createDurationString(mediaLinkToProcess.duration)
     }
-    let bandwidthString: string | undefined = undefined
+    let bandwidthString: string | undefined = undefined;
     if (typeof mediaLinkToProcess.bandwidth == "number") {
         bandwidthString = createBandwidthString(mediaLinkToProcess.bandwidth)
     }
-    let sizeString: string | undefined = undefined
+    let sizeString: string | undefined = undefined;
     if (typeof mediaLinkToProcess.size == "number") {
         sizeString = createSizeString(mediaLinkToProcess.size)
     }
+    const isAudioOnly = mediaLinkToProcess.mediaKind === "audio" || undefined
+    const isVideoOnly = mediaLinkToProcess.classification?.videoOnly || undefined
+    const manifestKind = mediaLinkToProcess.classification?.container === "dash"
+        ? "dash"
+        : mediaLinkToProcess.classification?.container === "hls"
+            ? "hls"
+            : undefined
     return {
         uri: mediaLinkToProcess.link,
         requestHeaders: mediaLinkToProcess.requestHeaders,
@@ -480,12 +762,79 @@ function createDownloadableMedia(
         size: sizeString,
         resolution: resolutionString,
         bandwidth: bandwidthString,
+        mediaKind: mediaLinkToProcess.mediaKind,
+        detectedAt: mediaLinkToProcess.detectedAt,
+        pageTitle: pageInfo.pageTitle || undefined,
+        pageUrl: pageInfo.pageUrl,
+        fileName: mediaLinkToProcess.name,
+        hasExplicitFileName: mediaLinkToProcess.hasExplicitFileName,
+        isAudioOnly,
+        isVideoOnly,
+        manifestKind,
         requiresYtDlp: mediaLinkToProcess.requiresYtDlp || undefined,
     }
 }
 
+function inferPlaylistKind(playlist: HLS.MediaPlaylist): "video" | "audio" | null {
+    // Media playlists do not carry CODECS. The first segment extension is the
+    // only structural hint; never use the playlist's own file name.
+    const first = playlist.segments[0]
+    if (!first) return null
+    const extension = getFileExtension(getFileFromUrl(first.uri) ?? "").toLowerCase()
+    if (isAudioExtension(extension)) return "audio"
+    if (isVideoExtension(extension)) return "video"
+    return null
+}
+
+function extractVariantUris(
+    masterUrl: string,
+    text: string | null | undefined,
+): string[] {
+    if (!text) return []
+    const uris: string[] = []
+    try {
+        // hls-parser is optional here: classification already told us it is a
+        // master, and the raw URIs are enough to hide child renditions later.
+        for (const line of text.split(/\r?\n/)) {
+            const trimmed = line.trim()
+            if (!trimmed) continue
+            if (trimmed.startsWith("#")) {
+                // EXT-X-MEDIA and I-FRAME-STREAM-INF keep their URI in an attribute.
+                if (trimmed.startsWith("#EXT-X-MEDIA:")
+                    || trimmed.startsWith("#EXT-X-I-FRAME-STREAM-INF:")) {
+                    const match = trimmed.match(/URI\s*=\s*"([^"]+)"/i)
+                    if (match) {
+                        try {
+                            uris.push(new URL(match[1], masterUrl).toString())
+                        } catch (e) {
+                            // ignore invalid rendition URI
+                        }
+                    }
+                }
+                continue
+            }
+            try {
+                uris.push(new URL(trimmed, masterUrl).toString())
+            } catch (e) {
+                // ignore invalid variant line
+            }
+        }
+    } catch (e) {
+        // ignore
+    }
+    return uris
+}
+
+function headersToRecord(headers: Headers): Record<string, string> {
+    const record: Record<string, string> = {}
+    headers.forEach((value, key) => {
+        record[key] = value
+    })
+    return record
+}
+
 function createResolutionString(resolution: Resolution) {
-    return `${resolution.width}p`
+    return resolution.height ? `${resolution.height}p` : `${resolution.width}p`
 }
 
 
@@ -500,70 +849,6 @@ function createDurationString(duration: number) {
     } else {
         const h = hours.toString().padStart(2, "0");
         return `${h}:${m}:${s}`
-    }
-}
-
-
-async function fetchHSLText(
-    request: Request
-) {
-    const acceptedContentTypes = HLSUtils.HLS_CONTENT_TYPES
-    const maxHLSPlaylistSize = HLSUtils.MAX_HLS_PLAYLIST_SIZE
-
-    const response = await run(async () => {
-        try {
-            return await fetch(request);
-        } catch (e) {
-            return null
-        }
-    })
-    if (!response) {
-        return null
-    }
-    if (!inRange(response.status, 200, 299)) {
-        return null;
-    }
-    const contentType = response
-        .headers
-        .get("Content-Type")
-        ?.toLowerCase()
-    if (!contentType) {
-        return null
-    }
-    const contentTypeMatch = acceptedContentTypes.some(
-        item => contentType.startsWith(item)
-    )
-    const length = getContentLength(response.headers)
-    let largeOrUnknownSize = true
-    if (length !== null && length < maxHLSPlaylistSize) {
-        largeOrUnknownSize = false
-    }
-    // some servers don't send proper content-type (@see HLSUtils.HLS_CONTENT_TYPES)
-    // however we parse the data as the request contains m3u8 in its url (we've already filtered the requests that matching m3u8 in [browder.webRequest])
-    // which probably contains playlist
-    // we first check content type if its valid we don't care about the size
-    // if the content type is not available we only proceed
-    // if the content-length exists and is smaller than max allowed size
-    if (contentTypeMatch || !largeOrUnknownSize) {
-        return await response.text();
-    }
-    return null
-}
-
-
-function resolveVariantUrl(
-    request: Request, // manifest request
-    variantUrl: string,
-) {
-    try {
-        const parsed = new URL(variantUrl, request.url);
-        const o: Request = new Request(parsed.toString())
-        request.headers.forEach((value, key, _) => {
-            o.headers.set(key, value);
-        })
-        return o
-    } catch (e) {
-        return new Request(variantUrl)
     }
 }
 

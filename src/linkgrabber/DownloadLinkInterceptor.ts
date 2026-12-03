@@ -18,6 +18,9 @@ import {detectMediaByHeaders, isManifestUrl, isSegmentContentType, isSegmentUrl}
 import {getFileExtension, getFileFromHeaders, getFileFromUrl} from "~/utils/URLUtils";
 import _ from "lodash";
 import * as BackgroundSharedState from "~/background/BackgroundSharedState";
+import {mediaRequestLog} from "~/media/MediaRequestLog";
+import {buildSuggestedFullName, cleanDocumentTitle, looksLikePlaylistOrSegment} from "~/media/MediaNaming";
+import {isAudioExtension, isVideoExtension} from "~/media/MediaUrlHints";
 
 type TabInfo = {
     title?: string,
@@ -107,7 +110,7 @@ export abstract class DownloadLinkInterceptor {
             return false
         }
         const type = getContentType(responseHeaders)
-        if (!type || isSegmentContentType(type)) {
+        if (!type || isSegmentContentType(type, url)) {
             return false
         }
         for (const hlsType of ["video", "audio"]) {
@@ -226,6 +229,43 @@ export abstract class DownloadLinkInterceptor {
         return true
     }
 
+    private resolveInterceptedMediaSuggestedName(
+        tabId: number,
+        url: string,
+        responseHeaders: Headers | null,
+    ): string | null {
+        if (responseHeaders && getFileFromHeaders(responseHeaders)) {
+            return null
+        }
+        const urlFile = getFileFromUrl(url)
+        const ext = urlFile ? getFileExtension(urlFile).toLowerCase() : ""
+        if (!ext || (!isVideoExtension(ext) && !isAudioExtension(ext))) {
+            return null
+        }
+        const isGenericUrlFile = !urlFile
+            || looksLikePlaylistOrSegment(urlFile)
+            || /^(?:videoplayback|video|audio|media|stream|play|download|\d+|[a-f0-9_-]{16,})(?:\.[a-z0-9]{1,5})?$/i.test(urlFile)
+        if (!isGenericUrlFile) {
+            return null
+        }
+        const tab = tabId >= 0 ? this.tabCache[tabId] : undefined
+        const tabTitle = tab?.title?.trim()
+        if (!tabTitle) {
+            return null
+        }
+        let host: string | null = null
+        try {
+            host = tab?.url ? new URL(tab.url).hostname : null
+        } catch {
+            host = null
+        }
+        const cleanTitle = cleanDocumentTitle(tabTitle, host)
+        if (!cleanTitle) {
+            return null
+        }
+        return buildSuggestedFullName(cleanTitle, ext)
+    }
+
     protected createDirectDownloadItemFromWebRequest(
         request: WebRequest.OnSendHeadersDetailsType,
     ): DownloadRequestItem {
@@ -239,13 +279,21 @@ export abstract class DownloadLinkInterceptor {
             })
         }
         const documentUrl = this.getDownloadPage(request)
+        const cachedFinalResponse = this.interceptedRequests[request.requestId]?.finalResponse
+        const responseHeaders = cachedFinalResponse
+            ? getHeaders(cachedFinalResponse.responseHeaders)
+            : null
         return {
             link: request.url,
             headers: headers,
             downloadPage: documentUrl,
             description: null,
             type: "http",
-            suggestedName: null,
+            suggestedName: this.resolveInterceptedMediaSuggestedName(
+                request.tabId,
+                request.url,
+                responseHeaders,
+            ),
         }
     }
 
@@ -484,6 +532,7 @@ export abstract class DownloadLinkInterceptor {
             if (_.isEmpty(requestHeaders)) {
                 requestHeaders = await getHeadersForUrl(downloadUrl) || {}
             }
+            let suggestedName: string | null = null
             if (interceptedRequest?.finalResponse) {
                 const response = interceptedRequest.finalResponse
                 if (this.isInConfigBlacklist(response.originUrl || response.url)) {
@@ -493,6 +542,11 @@ export abstract class DownloadLinkInterceptor {
                 if (!this.isDirectDownloadContent(response, responseHeaders)) {
                     return
                 }
+                suggestedName = this.resolveInterceptedMediaSuggestedName(
+                    response.tabId,
+                    downloadUrl,
+                    responseHeaders,
+                )
             }
 
             await this.cancelDownload(details.id)
@@ -501,7 +555,7 @@ export abstract class DownloadLinkInterceptor {
                 description: null,
                 downloadPage: downloadPage,
                 headers: requestHeaders,
-                suggestedName: null,
+                suggestedName,
                 type: "http",
             };
             await this.requestAddDownload(item)
@@ -616,6 +670,7 @@ export abstract class DownloadLinkInterceptor {
         if (!this.shouldProcessMedia(details)) {
             return
         }
+        this.recordMediaRequest(details, request)
         const isHLS = this.isHLSRequest(
             details.url,
             getHeaders(request.requestHeaders),
@@ -627,6 +682,26 @@ export abstract class DownloadLinkInterceptor {
                 isHLS,
             )
         }
+    }
+
+    /**
+     * Keep a bounded per-tab history of media-related requests. The master
+     * resolver uses it to find the playlist a player fetched just before the
+     * variant it is currently streaming, without guessing from file names.
+     */
+    private recordMediaRequest(
+        details: WebRequest.OnResponseStartedDetailsType,
+        request: WebRequest.OnSendHeadersDetailsType,
+    ) {
+        if (details.tabId < 0) return
+        const requestHeaders = getHeaders(request.requestHeaders)
+        mediaRequestLog.add(details.tabId, {
+            url: details.url,
+            initiator: details.initiator ?? null,
+            referer: requestHeaders.get("referer"),
+            documentUrl: details.documentUrl ?? null,
+            resourceType: details.type,
+        })
     }
 
     private shouldProcessMedia(details: WebRequest.OnResponseStartedDetailsType | WebRequest.OnCompletedDetailsType) {
@@ -663,6 +738,7 @@ export abstract class DownloadLinkInterceptor {
         if (!this.shouldProcessMedia(details)) {
             return
         }
+        this.recordMediaRequest(details, request)
         const requestHeaders = getHeaders(request.requestHeaders)
         const responseHeaders = getHeaders(details.responseHeaders)
         const isMedia = this.isDirectMedia(

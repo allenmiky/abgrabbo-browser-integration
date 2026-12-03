@@ -6,18 +6,14 @@ import {
     getNormalizedContentType,
 } from "~/utils/HeaderUtils";
 import {getFileExtension, getFileFromHeaders} from "~/utils/URLUtils";
+import {
+    DASH_CONTENT_TYPES,
+    getUrlMediaHint,
+    HLS_CONTENT_TYPES,
+    ManifestKind,
+} from "~/media/MediaUrlHints";
 
 const MIN_MEDIA_SIZE_BYTES = 500 * 1024
-
-const HLS_CONTENT_TYPES = new Set([
-    "application/vnd.apple.mpegurl",
-    "application/x-mpegurl",
-    "application/mpegurl",
-])
-
-const DASH_CONTENT_TYPES = new Set([
-    "application/dash+xml",
-])
 
 const MEDIA_EXTENSIONS = new Set([
     "mp4", "m4v", "webm", "mkv", "avi", "mov", "flv", "ogv", "mpeg", "mpg", "3gp", "ts",
@@ -43,47 +39,46 @@ const NOISE_CONTENT_TYPE_PREFIXES = [
 
 /** HLS/DASH segments & fMP4 init chunks are parts of a stream, never a standalone download entry. */
 export function isSegmentUrl(url: string): boolean {
-    try {
-        const path = new URL(url).pathname.toLowerCase()
-        if (/\.(ts|m4s|m4i|cmfv|cmfa|seg\d*)$/.test(path)) {
-            return true
-        }
-        const file = path.split("/").pop() ?? ""
-        // fMP4 init & numbered segment files (e.g. init-f6-v1.mp4, seg-1-f6-v1-x3.mp4, segment-0.mp4)
-        if (/^(?:init|seg|segment|chunk|frag)[-_.]/.test(file) || /[-_]init\.(?:mp4|m4a|m4v|webm)$/i.test(file)) {
-            return true
-        }
-        return false
-    } catch (e) {
-        return false
-    }
+    return getUrlMediaHint(url).segment
 }
 
-export function isManifestUrl(url: string): "hls" | "dash" | null {
-    try {
-        const path = new URL(url).pathname.toLowerCase()
-        if (path.endsWith(".m3u8")) return "hls"
-        if (path.endsWith(".mpd")) return "dash"
-        return null
-    } catch (e) {
-        return null
-    }
+export function getManifestKind(url: string): ManifestKind | null {
+    return getUrlMediaHint(url).manifest
 }
 
-export function isSegmentContentType(contentType: string): boolean {
+export function isManifestUrl(url: string): ManifestKind | null {
+    return getManifestKind(url)
+}
+
+export function isSegmentContentType(contentType: string, url?: string): boolean {
     const normalized = contentType.toLowerCase().split(";")[0].trim()
-    return normalized === "video/iso.segment"
-        || normalized === "audio/iso.segment"
-        || normalized === "video/mp2t"
-        || normalized === "audio/mp2t"
+    if (normalized === "video/iso.segment" || normalized === "audio/iso.segment") {
+        // fMP4/DASH chunks are always parts of a stream.
+        return true
+    }
+    if (normalized === "video/mp2t" || normalized === "audio/mp2t") {
+        // `.ts` is also a complete MPEG-TS file on some sites. Only treat it
+        // as a segment when the URL itself looks segmented.
+        return url ? isSegmentUrl(url) : true
+    }
+    return false
 }
 
-export function isMediaCandidateByHeaders(headers: Headers): boolean {
+export function isMediaCandidateByHeaders(headers: Headers, url?: string): boolean {
     const contentType = getNormalizedContentType(headers)
-    if (isSegmentContentType(contentType)) {
+    if (isSegmentContentType(contentType, url)) {
         return false
     }
+
+    const hint = url ? getUrlMediaHint(url) : null
+    if (hint?.segment) {
+        return false
+    }
+
     if (HLS_CONTENT_TYPES.has(contentType) || DASH_CONTENT_TYPES.has(contentType)) {
+        return true
+    }
+    if (hint?.manifest) {
         return true
     }
     if (contentType.startsWith("video/") || contentType.startsWith("audio/")) {
@@ -93,9 +88,18 @@ export function isMediaCandidateByHeaders(headers: Headers): boolean {
         return false
     }
 
+    // A recognisable video/audio URL is enough. This is the main fix for CDNs
+    // that label the response `application/octet-stream` (or send no type at
+    // all) and use a signed, extension-less URL.
+    if (hint && (hint.kind === "video" || hint.kind === "audio")) {
+        return true
+    }
+
     // Extension-less CDNs often use octet-stream (or no type at all). Require a
     // real media filename, or a large file that supports byte ranges / attachment.
-    if (contentType === "application/octet-stream" || contentType === "") {
+    if (contentType === "application/octet-stream"
+        || contentType === "binary/octet-stream"
+        || contentType === "") {
         const fileName = getFileFromHeaders(headers)
         if (fileName) {
             const extension = getFileExtension(fileName).toLowerCase()
@@ -120,15 +124,17 @@ export function detectMediaByHeaders(
     requestHeaders: Headers,
     responseHeaders: Headers,
 ): InterceptedMediaResult | false {
-    if (isSegmentUrl(url)) {
+    const hint = getUrlMediaHint(url)
+    if (hint.segment) {
         return false
     }
     const contentType = getNormalizedContentType(responseHeaders)
     if (contentType === "text/html" || contentType === "application/xhtml+xml") {
         return false
     }
-    const manifestKind = isManifestUrl(url)
-    if (manifestKind === "hls" || HLS_CONTENT_TYPES.has(contentType)) {
+    const manifestKind = hint.manifest ?? (HLS_CONTENT_TYPES.has(contentType) ? "hls" : null)
+        ?? (DASH_CONTENT_TYPES.has(contentType) ? "dash" : null)
+    if (manifestKind === "hls") {
         return {
             type: "media",
             mediaType: "hls",
@@ -137,7 +143,7 @@ export function detectMediaByHeaders(
             responseHeaders,
         }
     }
-    if (manifestKind === "dash" || DASH_CONTENT_TYPES.has(contentType)) {
+    if (manifestKind === "dash") {
         return {
             type: "media",
             mediaType: "http",
@@ -146,7 +152,7 @@ export function detectMediaByHeaders(
             responseHeaders,
         }
     }
-    if (!isMediaCandidateByHeaders(responseHeaders)) {
+    if (!isMediaCandidateByHeaders(responseHeaders, url)) {
         return false
     }
     return {
