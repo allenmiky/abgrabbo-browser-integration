@@ -11,7 +11,7 @@ import {getContentDisposition, getContentLength, getContentType} from "~/utils/H
 import {getFileExtension, getFileFromUrl, getFileNameWithoutExtension} from "~/utils/URLUtils";
 import {getFileNameFromHeader} from "~/utils/ExtractFileNameFromHeader";
 import {MAX_HLS_PLAYLIST_SIZE} from "~/media/HLSUtils";
-import {isMediaCandidateByHeaders} from "~/media/MediaHeaderDetector";
+import {isManifestUrl, isMediaCandidateByHeaders} from "~/media/MediaHeaderDetector";
 
 type MediaLinkToProcess = {
     pageIndex: number, // if this is not the same as current page index then we don't process it
@@ -137,6 +137,7 @@ export class MediaOnTab {
         applyHeadersToProcessingItem(mediaToProcess, requestHeaders)
         let filenameWithExtension: string | null = null;
         let extension: string | null = null;
+        const manifestKind = isManifestUrl(url)
         const contentDisposition = getContentDisposition(responseHeaders);
         if (contentDisposition) {
             filenameWithExtension = getFileNameFromHeader(contentDisposition)
@@ -146,6 +147,11 @@ export class MediaOnTab {
         }
         if (filenameWithExtension) {
             extension = getFileExtension(filenameWithExtension)
+        }
+        // The URL is the authoritative signal for a DASH manifest. A CDN may
+        // label it application/xml or send a generic Content-Disposition name.
+        if (manifestKind === "dash") {
+            extension = "mpd"
         }
         if (!extension) {
             const contentType = getContentType(responseHeaders)
@@ -168,7 +174,7 @@ export class MediaOnTab {
         mediaToProcess.size = getContentLength(responseHeaders) ?? undefined
         // A bare .mpd is only a manifest, not playable media. Route it via yt-dlp.
         const contentType = getContentType(responseHeaders)?.toLowerCase() ?? ""
-        if (contentType.includes("dash+xml") || extension === "mpd") {
+        if (manifestKind === "dash" || contentType.includes("dash+xml") || extension === "mpd") {
             mediaToProcess.requiresYtDlp = true
         }
         this.onMediaProcessed(mediaToProcess)
@@ -185,10 +191,12 @@ export class MediaOnTab {
         });
         const content = await fetchHSLText(request)
         if (content == null) {
+            this.publishHlsFallback(mediaToProcess, url, requestHeaders)
             return
         }
         const playlist = this.parseHLS(content)
         if (playlist == null) {
+            this.publishHlsFallback(mediaToProcess, url, requestHeaders)
             return
         }
         if (playlist.isMasterPlaylist) {
@@ -215,14 +223,21 @@ export class MediaOnTab {
                 const newRequest = run(() => resolveVariantUrl(request, variant.uri))
                 void this.processHLS(newRequest.url, newRequest.headers)
             }
+            if (playlist.variants.length === 0) {
+                this.publishHlsFallback(mediaToProcess, url, requestHeaders)
+            }
         } else {
             if (playlist.segments.length == 0) {
-                return // empty list?
+                this.publishHlsFallback(mediaToProcess, url, requestHeaders)
+                return
             }
             const filename = getFileFromUrl(playlist.segments[0].uri)
             const extension = filename && getFileExtension(filename)
             if (extension !== "ts") {
-                return // we only support ts files for now
+                // Keep the manifest visible and let yt-dlp/ffmpeg handle fMP4
+                // (.m4s), extensionless, and other segment layouts.
+                this.publishHlsFallback(mediaToProcess, url, requestHeaders)
+                return
             }
             mediaToProcess.fileExtension = extension
             mediaToProcess.type = "hls"
@@ -238,6 +253,19 @@ export class MediaOnTab {
             applyHeadersToProcessingItem(mediaToProcess, requestHeaders)
             this.onMediaProcessed(mediaToProcess)
         }
+    }
+
+    private publishHlsFallback(
+        media: MediaLinkToProcess,
+        url: string,
+        requestHeaders: Headers,
+    ) {
+        media.link = url
+        media.type = "hls"
+        media.fileExtension = "m3u8"
+        media.requiresYtDlp = true
+        applyHeadersToProcessingItem(media, requestHeaders)
+        this.onMediaProcessed(media)
     }
 
 

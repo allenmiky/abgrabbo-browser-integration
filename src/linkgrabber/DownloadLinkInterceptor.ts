@@ -14,7 +14,7 @@ import * as DateUtils from "~/utils/DateUtils";
 import {OnMediaInterceptedFromRequestListener} from "~/media/OnMediaInterceptedFromRequestListener";
 import {MEDIA_BLACKLIST_URLS} from "~/media/MediaBlackList";
 import {getContentLength, getContentType} from "~/utils/HeaderUtils";
-import {detectMediaByHeaders} from "~/media/MediaHeaderDetector";
+import {detectMediaByHeaders, isManifestUrl, isSegmentContentType, isSegmentUrl} from "~/media/MediaHeaderDetector";
 import {getFileExtension, getFileFromHeaders, getFileFromUrl} from "~/utils/URLUtils";
 import _ from "lodash";
 import * as BackgroundSharedState from "~/background/BackgroundSharedState";
@@ -103,8 +103,11 @@ export abstract class DownloadLinkInterceptor {
         requestHeaders: Headers,
         responseHeaders: Headers,
     ): InterceptedMediaResult | false {
+        if (isSegmentUrl(url)) {
+            return false
+        }
         const type = getContentType(responseHeaders)
-        if (!type) {
+        if (!type || isSegmentContentType(type)) {
             return false
         }
         for (const hlsType of ["video", "audio"]) {
@@ -646,10 +649,12 @@ export abstract class DownloadLinkInterceptor {
                 return false
             }
         }
-        // check file size minimum requirement
-        const contentLength = getContentLength(getHeaders(details.responseHeaders))
-        if (!this.doWeAcceptThisFileSize(contentLength)) {
-            return false
+        // Manifests (.m3u8 / .mpd) are small text files; never drop them for minimum file size.
+        if (!isManifestUrl(details.url)) {
+            const contentLength = getContentLength(getHeaders(details.responseHeaders))
+            if (!this.doWeAcceptThisFileSize(contentLength)) {
+                return false
+            }
         }
         return true
     }

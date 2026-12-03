@@ -67,15 +67,25 @@ export async function addYtDlpPageDownload(
     link: string,
     suggestedName: string | null,
     downloadPage: string,
+    requestHeaders: DownloadRequestHeaders | null = null,
 ) {
     const ytCookies = await collectYtCookiesNetscape(downloadPage)
+    let resolvedHeaders = requestHeaders
+    if (!resolvedHeaders && Configs.getLatestConfig().sendHeaders) {
+        try {
+            const fetched = await sendMessage(DefinedCommands.GET_HEADERS, [link], "background")
+            resolvedHeaders = fetched?.[0] ?? null
+        } catch {
+            // ignored
+        }
+    }
     await sendMessage(
         DefinedCommands.ADD_DOWNLOAD,
         [
             {
                 link,
                 downloadPage,
-                headers: null,
+                headers: Configs.getLatestConfig().sendHeaders ? resolvedHeaders : null,
                 description: null,
                 suggestedName,
                 type: "yt-dlp",

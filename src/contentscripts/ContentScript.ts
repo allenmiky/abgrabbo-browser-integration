@@ -45,11 +45,14 @@ export default defineExtensionEntry()
     .withType(ContentScriptEntryType)
     .withInit(async () => {
         try {
+            const isTopFrame = window === window.top
             mousePosition.boot()
             HoldingKeyTracker.boot()
-            selectionPopup.setOnPopupClicked(async () => {
-                checkAndReportLinks()
-            })
+            if (isTopFrame) {
+                selectionPopup.setOnPopupClicked(async () => {
+                    checkAndReportLinks()
+                })
+            }
             const ytdlpPageUris = new Set<string>()
             let sniffedMedia: DownloadableMedia[] = []
             let domMedia: DownloadableMedia[] = []
@@ -95,7 +98,12 @@ export default defineExtensionEntry()
                     if (ytdlpPageUris.has(media.uri) || media.protected || media.requiresYtDlp) {
                         // Encrypted HLS and DASH manifests are not real direct
                         // downloads: let yt-dlp resolve keys/quality instead.
-                        await addYtDlpPageDownload(media.uri, media.displayName ?? null, location.href)
+                        await addYtDlpPageDownload(
+                            media.uri,
+                            media.displayName ?? null,
+                            location.href,
+                            media.requestHeaders ?? null,
+                        )
                         MediaPopup.toggleList(false)
                         return
                     }
@@ -145,62 +153,64 @@ export default defineExtensionEntry()
                 MediaPopup.resetForNavigation()
             })
 
-            document.addEventListener("selectionchange", () => {
-                lastSelectionConsumed = true
-                const selection = window.getSelection();
-                if (!selection || selection.type !== "Range") {
-                    selectionPopup.closeAddDownloadPopupUi();
-                }
-            })
-
-            document.addEventListener("mousedown", () => {
-                showPopupDelayed.cancel()
-            })
-
-            document.addEventListener("mouseup", () => {
-                showPopupDelayed(() => {
-                    const mousePositionInPage = mousePosition.getMousePositionInPage();
-                    if (!shouldCreatePopup() || mousePositionInPage === null) {
-                        return;
-                    }
+            if (isTopFrame) {
+                document.addEventListener("selectionchange", () => {
+                    lastSelectionConsumed = true
                     const selection = window.getSelection();
-                    if (selection == null) {
-                        return;
-                    }
-                    if (selection.type !== "Range") {
-                        return;
-                    }
-                    const linksFromSelection = getLinksFromSelection(selection);
-                    if (linksFromSelection.length == 0) {
-                        return
-                    }
-                    lastSelectionConsumed = false
-                    selectionPopup.showAddDownloadPopupUi(mousePositionInPage)
-                })
-                run(async () => {
-                    try {
-                        await sendMessage(
-                            DefinedCommands.SET_HOLDING_KEY,
-                            HoldingKeyTracker.getHoldingKey(),
-                            "background"
-                        )
-                    } catch (e) {
-                        // ignored
-                    } finally {
-                        HoldingKeyTracker.clear()
+                    if (!selection || selection.type !== "Range") {
+                        selectionPopup.closeAddDownloadPopupUi();
                     }
                 })
-            })
 
-            onMessage(DefinedCommands.SHOW_LOG, (msg) => {
-                console.log(...msg.data)
-            })
-            onMessage(DefinedCommands.SHOW_ALERT, (msg) => {
-                alert(createAlertStringForMyExtension(msg.data))
-            })
-            onMessage(DefinedCommands.CHECK_SELECTED_TEXT_FOR_LINKS, (msg) => {
-                checkAndReportLinks()
-            })
+                document.addEventListener("mousedown", () => {
+                    showPopupDelayed.cancel()
+                })
+
+                document.addEventListener("mouseup", () => {
+                    showPopupDelayed(() => {
+                        const mousePositionInPage = mousePosition.getMousePositionInPage();
+                        if (!shouldCreatePopup() || mousePositionInPage === null) {
+                            return;
+                        }
+                        const selection = window.getSelection();
+                        if (selection == null) {
+                            return;
+                        }
+                        if (selection.type !== "Range") {
+                            return;
+                        }
+                        const linksFromSelection = getLinksFromSelection(selection);
+                        if (linksFromSelection.length == 0) {
+                            return
+                        }
+                        lastSelectionConsumed = false
+                        selectionPopup.showAddDownloadPopupUi(mousePositionInPage)
+                    })
+                    run(async () => {
+                        try {
+                            await sendMessage(
+                                DefinedCommands.SET_HOLDING_KEY,
+                                HoldingKeyTracker.getHoldingKey(),
+                                "background"
+                            )
+                        } catch (e) {
+                            // ignored
+                        } finally {
+                            HoldingKeyTracker.clear()
+                        }
+                    })
+                })
+
+                onMessage(DefinedCommands.SHOW_LOG, (msg) => {
+                    console.log(...msg.data)
+                })
+                onMessage(DefinedCommands.SHOW_ALERT, (msg) => {
+                    alert(createAlertStringForMyExtension(msg.data))
+                })
+                onMessage(DefinedCommands.CHECK_SELECTED_TEXT_FOR_LINKS, (msg) => {
+                    checkAndReportLinks()
+                })
+            }
             onMessage(DefinedCommands.DOWNLOADABLE_MEDIA_DETECTED, (msg) => {
                 applyDetectedMedia(msg.data as DetectedMediaMessage | DownloadableMedia[])
             })

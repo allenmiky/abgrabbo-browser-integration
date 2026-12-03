@@ -19,6 +19,9 @@ export function getBaseManifest() {
         content_scripts: [{
             matches: ["*://*/*"],
             js: ["src/entrypoint/ContentScript.ts"],
+            // Run in embedded video iframes too, just like MDM.
+            all_frames: true,
+            match_about_blank: true,
             // Be listening before media responses arrive during a (re)load.
             run_at: "document_start",
         }],

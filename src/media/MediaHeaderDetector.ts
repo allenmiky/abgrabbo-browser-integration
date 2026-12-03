@@ -41,18 +41,48 @@ const NOISE_CONTENT_TYPE_PREFIXES = [
     "application/x-7z-compressed",
 ]
 
-/** HLS/DASH segments are parts of a stream, never a standalone download entry. */
-function isSegmentUrl(url: string): boolean {
+/** HLS/DASH segments & fMP4 init chunks are parts of a stream, never a standalone download entry. */
+export function isSegmentUrl(url: string): boolean {
     try {
         const path = new URL(url).pathname.toLowerCase()
-        return /\.(ts|m4s|m4i|cmfv|cmfa|seg\d*)$/.test(path)
+        if (/\.(ts|m4s|m4i|cmfv|cmfa|seg\d*)$/.test(path)) {
+            return true
+        }
+        const file = path.split("/").pop() ?? ""
+        // fMP4 init & numbered segment files (e.g. init-f6-v1.mp4, seg-1-f6-v1-x3.mp4, segment-0.mp4)
+        if (/^(?:init|seg|segment|chunk|frag)[-_.]/.test(file) || /[-_]init\.(?:mp4|m4a|m4v|webm)$/i.test(file)) {
+            return true
+        }
+        return false
     } catch (e) {
         return false
     }
 }
 
+export function isManifestUrl(url: string): "hls" | "dash" | null {
+    try {
+        const path = new URL(url).pathname.toLowerCase()
+        if (path.endsWith(".m3u8")) return "hls"
+        if (path.endsWith(".mpd")) return "dash"
+        return null
+    } catch (e) {
+        return null
+    }
+}
+
+export function isSegmentContentType(contentType: string): boolean {
+    const normalized = contentType.toLowerCase().split(";")[0].trim()
+    return normalized === "video/iso.segment"
+        || normalized === "audio/iso.segment"
+        || normalized === "video/mp2t"
+        || normalized === "audio/mp2t"
+}
+
 export function isMediaCandidateByHeaders(headers: Headers): boolean {
     const contentType = getNormalizedContentType(headers)
+    if (isSegmentContentType(contentType)) {
+        return false
+    }
     if (HLS_CONTENT_TYPES.has(contentType) || DASH_CONTENT_TYPES.has(contentType)) {
         return true
     }
@@ -90,13 +120,38 @@ export function detectMediaByHeaders(
     requestHeaders: Headers,
     responseHeaders: Headers,
 ): InterceptedMediaResult | false {
-    if (!isMediaCandidateByHeaders(responseHeaders) || isSegmentUrl(url)) {
+    if (isSegmentUrl(url)) {
         return false
     }
     const contentType = getNormalizedContentType(responseHeaders)
+    if (contentType === "text/html" || contentType === "application/xhtml+xml") {
+        return false
+    }
+    const manifestKind = isManifestUrl(url)
+    if (manifestKind === "hls" || HLS_CONTENT_TYPES.has(contentType)) {
+        return {
+            type: "media",
+            mediaType: "hls",
+            url,
+            requestHeaders,
+            responseHeaders,
+        }
+    }
+    if (manifestKind === "dash" || DASH_CONTENT_TYPES.has(contentType)) {
+        return {
+            type: "media",
+            mediaType: "http",
+            url,
+            requestHeaders,
+            responseHeaders,
+        }
+    }
+    if (!isMediaCandidateByHeaders(responseHeaders)) {
+        return false
+    }
     return {
         type: "media",
-        mediaType: HLS_CONTENT_TYPES.has(contentType) ? "hls" : "http",
+        mediaType: "http",
         url,
         requestHeaders,
         responseHeaders,
