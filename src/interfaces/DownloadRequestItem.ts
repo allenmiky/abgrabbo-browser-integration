@@ -10,5 +10,7 @@ export interface DownloadRequestItem {
     ytCookies?: string | null
     // The browser's own proxy, so the app egress IP matches the signed URL.
     browserProxy?: BrowserProxyInfo | null
+    selectedFormatId?: string | null
+    selectedQualityId?: string | null
 }
 export type DownloadRequestHeaders = Record<string, string>

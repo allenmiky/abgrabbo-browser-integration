@@ -1,4 +1,4 @@
-import {IAppApi} from "~/backend/IAppApi";
+import {IAppApi, ProbeQualitiesRequest, ProbeQualitiesResponse} from "~/backend/IAppApi";
 import {AddDownloadRequest} from "~/interfaces/AddDownloadRequest";
 import {NativeMessagingTransport} from "./nativemessaging/NativeMessagingTransport";
 
@@ -61,5 +61,12 @@ export class NativeMessagingApi implements IAppApi {
             null,
         );
         return true;
+    }
+
+    async probeQualities(request: ProbeQualitiesRequest): Promise<ProbeQualitiesResponse> {
+        return await this.transport.requestTyped<ProbeQualitiesResponse>(
+            "probe-qualities",
+            request,
+        );
     }
 }

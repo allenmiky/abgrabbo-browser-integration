@@ -1,5 +1,11 @@
 import {describe, expect, test} from "vitest";
-import {extractUrlAssetIds, normalizeTokenUrl, scopeMediaToActivePlayer, type PlayerMediaInput} from "~/media/ActivePlayerScope";
+import {
+    extractUrlAssetIds,
+    filterJunkLinksForPopup,
+    normalizeTokenUrl,
+    scopeMediaToActivePlayer,
+    type PlayerMediaInput,
+} from "~/media/ActivePlayerScope";
 import type {DownloadableMedia} from "~/media/MediaOnTab";
 
 function fakePlayer(urls: string[], ids: string[] = []): PlayerMediaInput {
@@ -96,5 +102,83 @@ describe("ActivePlayerScope", () => {
         const active = fakePlayer([])
         const scoped = scopeMediaToActivePlayer(items, active, [], 600_000)
         expect(scoped).toHaveLength(1)
+    })
+})
+
+describe("filterJunkLinksForPopup", () => {
+    test("YouTube: drops unverified googlevideo playback URLs and leaves main yt-dlp page link", () => {
+        const ytPage: DownloadableMedia = {
+            type: "http",
+            uri: "https://www.youtube.com/watch?v=xzYAkx_yHOk",
+            extension: "yt-dlp",
+            displayName: "Hone Wali Biwi",
+        }
+        const playbackJunk: DownloadableMedia[] = Array.from({length: 7}, (_, idx) => ({
+            type: "http",
+            uri: `https://rr3---sn-25ge7nsd.googlevideo.com/videoplayback?itag=${137 + idx}&range=0-65535`,
+            extension: "mp4",
+            verification: "unverified",
+            mediaKind: "video",
+        }))
+
+        const result = filterJunkLinksForPopup([ytPage, ...playbackJunk], true)
+        expect(result).toHaveLength(1)
+        expect(result[0].uri).toBe(ytPage.uri)
+    })
+
+    test("Kick: drops tiny 699.76 KB preview MP4 when main HLS stream is present", () => {
+        const kickHls: DownloadableMedia = {
+            type: "hls",
+            uri: "https://stream.kick.com/master.m3u8",
+            extension: "mp4",
+            requiresYtDlp: true,
+            manifestKind: "hls",
+        }
+        const tinyMp4: DownloadableMedia = {
+            type: "http",
+            uri: "https://cdn.kick.com/preview-clip.mp4",
+            extension: "mp4",
+            size: "699.76 KB",
+            verification: "verified",
+            mediaKind: "video",
+        }
+
+        const result = filterJunkLinksForPopup([kickHls, tinyMp4], false)
+        expect(result).toHaveLength(1)
+        expect(result[0].uri).toBe(kickHls.uri)
+    })
+
+    test("Reddit / direct HD MP4: preserves >= 2 MB verified MP4 alongside HLS", () => {
+        const hls: DownloadableMedia = {
+            type: "hls",
+            uri: "https://v.redd.it/abc/HLSPlaylist.m3u8",
+            extension: "mp4",
+            requiresYtDlp: true,
+        }
+        const fullMp4: DownloadableMedia = {
+            type: "http",
+            uri: "https://packaged-media.redd.it/abc/pb/m2-res_720p.mp4",
+            extension: "mp4",
+            size: "7.35 MB",
+            verification: "verified",
+            mediaKind: "video",
+        }
+
+        const result = filterJunkLinksForPopup([hls, fullMp4], false)
+        expect(result).toHaveLength(2)
+    })
+
+    test("keeps solo small MP4 when no other primary stream exists", () => {
+        const soloShortClip: DownloadableMedia = {
+            type: "http",
+            uri: "https://example.com/short-meme.mp4",
+            extension: "mp4",
+            size: "699.76 KB",
+            verification: "verified",
+            mediaKind: "video",
+        }
+
+        const result = filterJunkLinksForPopup([soloShortClip], false)
+        expect(result).toHaveLength(1)
     })
 })

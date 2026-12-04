@@ -4,7 +4,7 @@ import * as Configs from "~/configs/Config"
 import {DownloadRequestItem} from "~/interfaces/DownloadRequestItem";
 import {DownloadRequestOptions} from "~/interfaces/DownloadRequestOptions";
 import Constants from "~/utils/Constants";
-import {IAppApi} from "~/backend/IAppApi";
+import {IAppApi, ProbeQualitiesRequest, ProbeQualitiesResponse} from "~/backend/IAppApi";
 import {NativeMessagingApi} from "~/backend/NativeMessagingApi";
 import {
     NativeMessagingEventListener,
@@ -138,6 +138,17 @@ export async function addDownload(
         items: downloadRequestItems,
         options: downloadRequestOptions,
     })
+}
+
+export async function probeQualities(
+    request: ProbeQualitiesRequest,
+): Promise<ProbeQualitiesResponse> {
+    await refreshNativeMessagingSupport()
+    const api = getApi();
+    if (!api.probeQualities) {
+        return {qualities: []}
+    }
+    return await api.probeQualities(request)
 }
 
 export async function isAppReachable() {

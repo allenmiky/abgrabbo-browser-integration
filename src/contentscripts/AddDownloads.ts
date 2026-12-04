@@ -2,7 +2,7 @@ import {DownloadRequestHeaders, DownloadRequestItem} from "~/interfaces/Download
 import {sendMessage} from "webext-bridge/content-script";
 import * as Configs from "~/configs/Config"
 import {DefinedCommands} from "~/message/Commands";
-import browser from "webextension-polyfill";
+import {collectCookiesNetscape} from "~/utils/CookiesUtil";
 
 export async function addDownloads(downloadItems: Array<DownloadRequestItem>) {
     if (Configs.getLatestConfig().sendHeaders) {
@@ -34,63 +34,13 @@ export async function addDownloads(downloadItems: Array<DownloadRequestItem>) {
     await sendMessage(DefinedCommands.ADD_DOWNLOAD, downloadItems, "background")
 }
 
-/**
- * Collect cookies for the page (and the YouTube/Google CDN family) from the
- * browser's own cookie store and format them as a Netscape HTTP Cookie File
- * string that yt-dlp understands when passed via --cookies <file>.
- *
- * Third-party sites often gate video behind a session cookie, so the page's own
- * cookies matter as much as YouTube's.
- */
-async function collectCookiesNetscape(pageUrl: string): Promise<string | null> {
-    type BrowserCookie = {
-        domain: string
-        path: string
-        secure: boolean
-        expirationDate?: number
-        name: string
-        value: string
-    }
-    const byKey = new Map<string, BrowserCookie>()
-    const remember = (cookies: BrowserCookie[]) => {
-        for (const c of cookies) {
-            byKey.set(`${c.domain}\t${c.path}\t${c.name}`, c)
-        }
-    }
-    try {
-        // Cookies the browser would send to the page itself (covers the site's
-        // own domain and any parent-domain cookies).
-        remember(await browser.cookies.getAll({url: pageUrl}) as BrowserCookie[])
-    } catch (e) {
-        // The page URL can be exotic (blob:, about:); ignore and use domains.
-        console.log("grabbo: failed to read page cookies", e)
-    }
-    try {
-        const domains = [".youtube.com", ".google.com", ".googlevideo.com", ".ggpht.com"]
-        const lists = await Promise.all(domains.map(d => browser.cookies.getAll({domain: d})))
-        remember(lists.flat() as BrowserCookie[])
-    } catch (e) {
-        console.log("grabbo: failed to read yt cookies", e)
-    }
-
-    if (byKey.size === 0) return null
-
-    const lines: string[] = ["# Netscape HTTP Cookie File"]
-    for (const c of byKey.values()) {
-        const domain = c.domain.startsWith(".") ? c.domain : "." + c.domain
-        const flag = domain.startsWith(".") ? "TRUE" : "FALSE"
-        const secure = c.secure ? "TRUE" : "FALSE"
-        const expiry = c.expirationDate ? Math.round(c.expirationDate) : 0
-        lines.push(`${domain}\t${flag}\t${c.path}\t${secure}\t${expiry}\t${c.name}\t${c.value}`)
-    }
-    return lines.join("\n")
-}
-
 export async function addYtDlpPageDownload(
     link: string,
     suggestedName: string | null,
     downloadPage: string,
     requestHeaders: DownloadRequestHeaders | null = null,
+    selectedFormatId: string | null = null,
+    selectedQualityId: string | null = null,
 ) {
     const ytCookies = await collectCookiesNetscape(downloadPage)
     let resolvedHeaders = requestHeaders
@@ -113,6 +63,8 @@ export async function addYtDlpPageDownload(
                 suggestedName,
                 type: "yt-dlp",
                 ytCookies: ytCookies,
+                selectedFormatId,
+                selectedQualityId,
             } as DownloadRequestItem
         ],
         "background"

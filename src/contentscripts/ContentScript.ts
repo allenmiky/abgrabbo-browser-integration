@@ -19,8 +19,10 @@ import {bootYtDlpPageDetection, YtDlpPageEntry} from "~/contentscripts/YtDlpPage
 import type {DetectedMediaMessage} from "~/message/DetectedMedia";
 import {bootDomMediaDetection, DomMediaScan} from "~/contentscripts/DomMediaDetector";
 import {applyMediaNaming, readNamingCandidates} from "~/media/MediaNaming";
-import {collectPlayerIdentity, scopeMediaToActivePlayer} from "~/media/ActivePlayerScope";
+import {collectPlayerIdentity, filterJunkLinksForPopup, scopeMediaToActivePlayer} from "~/media/ActivePlayerScope";
 import {findAncestorComposed} from "~/utils/DomQuery";
+import {buildVariantsFromProbedQualities} from "~/media/ManifestVariants";
+import type {ProbeQualitiesResponse} from "~/backend/IAppApi";
 
 const VIDEO_EXTENSIONS = new Set([
     "mp4", "m4v", "webm", "mkv", "avi", "mov", "flv", "ogv", "mpeg", "mpg",
@@ -102,20 +104,97 @@ export default defineExtensionEntry()
                 }
             }
 
+            const probedQualitiesByUrl = new Map<string, ProbeQualitiesResponse>()
+            const probedVariantChildUrls = new Set<string>()
+            const probeRequestedUrls = new Set<string>()
+            let sniffedProbeCount = 0
             const playerActivatedAt = new WeakMap<Element, number>()
             let lastActivePlayerEl: Element | null = null
+
+            const shouldProbeMediaQualities = (media: DownloadableMedia): boolean => {
+                if (media.variants?.length) return false
+                if (media.isAudioOnly || media.mediaKind === "audio") return false
+                if (probedVariantChildUrls.has(media.uri)) return false
+                const ext = mediaExtension(media)
+                return ytdlpPageUris.has(media.uri)
+                    || Boolean(media.requiresYtDlp)
+                    || media.manifestKind === "hls"
+                    || media.manifestKind === "dash"
+                    || ext === "m3u8"
+                    || ext === "mpd"
+            }
+
+            const enrichMediaWithProbedQualities = (media: DownloadableMedia): DownloadableMedia => {
+                if (media.variants?.length) return media
+                const response = probedQualitiesByUrl.get(media.uri)
+                if (!response?.qualities?.length) return media
+                const variants = buildVariantsFromProbedQualities(media.uri, response.qualities, media)
+                const singleResolution = media.resolution
+                    ?? response.qualities.find(q => !q.isAudioOnly && q.id !== "best" && q.resolution)?.resolution
+                    ?? undefined
+                if (!variants?.length && singleResolution === media.resolution) {
+                    return media
+                }
+                return {
+                    ...media,
+                    resolution: singleResolution,
+                    variants: variants ?? media.variants,
+                    variantCount: variants ? variants.length + 1 : media.variantCount,
+                }
+            }
+
+            const requestYtDlpQualities = (media: DownloadableMedia) => {
+                const targetUrl = media.uri
+                if (probeRequestedUrls.has(targetUrl) || probedQualitiesByUrl.has(targetUrl)) {
+                    return
+                }
+                const isPageEntry = ytdlpPageUris.has(targetUrl)
+                if (!isPageEntry && sniffedProbeCount >= 4) {
+                    return
+                }
+                probeRequestedUrls.add(targetUrl)
+                if (!isPageEntry) {
+                    sniffedProbeCount++
+                }
+                void (async () => {
+                    try {
+                        const downloadPage = !isTopFrame && media.pageUrl ? media.pageUrl : location.href
+                        const response = await sendMessage(
+                            DefinedCommands.PROBE_QUALITIES,
+                            {
+                                link: targetUrl,
+                                downloadPage,
+                                headers: media.requestHeaders ?? null,
+                            },
+                            "background",
+                        ) as ProbeQualitiesResponse | null
+                        if (!response?.qualities?.length) return
+                        probedQualitiesByUrl.set(targetUrl, response)
+                        for (const childUrl of response.variantUrls ?? []) {
+                            if (childUrl && childUrl !== targetUrl) {
+                                probedVariantChildUrls.add(childUrl)
+                            }
+                        }
+                        renderMediaPopup()
+                    } catch {
+                        // silent fallback: app might not have yt-dlp binary ready yet
+                    }
+                })()
+            }
 
             const renderMediaPopup = () => {
                 // Network-detected entries win: they carry headers + verification.
                 const seen = new Set<string>()
                 const merged: DownloadableMedia[] = []
-                for (const item of [...sniffedMedia, ...domMedia]) {
+                for (const rawItem of [...sniffedMedia, ...domMedia]) {
+                    if (probedVariantChildUrls.has(rawItem.uri)) continue
+                    const item = enrichMediaWithProbedQualities(rawItem)
                     if (seen.has(item.uri)) continue
                     seen.add(item.uri)
                     merged.push(item)
                 }
                 if (ytdlpPageMedia && !seen.has(ytdlpPageMedia.uri)) {
-                    merged.unshift(ytdlpPageMedia)
+                    merged.unshift(enrichMediaWithProbedQualities(ytdlpPageMedia))
                 } else if (!ytdlpPageMedia) {
                     // The player is running on blob:/MSE segments (or a <video>
                     // exists while only audio surfaced). There is no direct video
@@ -149,7 +228,10 @@ export default defineExtensionEntry()
                     ? {element: activePlayer, identity: collectPlayerIdentity(activePlayer)}
                     : null
 
-                const scoped = scopeMediaToActivePlayer(merged, activeInput, otherPlayers, activatedAt)
+                const scoped = filterJunkLinksForPopup(
+                    scopeMediaToActivePlayer(merged, activeInput, otherPlayers, activatedAt),
+                    ytdlpPageMedia !== null,
+                )
 
                 // One naming pipeline for the popup label and the app payload,
                 // so they can never disagree.
@@ -176,20 +258,27 @@ export default defineExtensionEntry()
                     extension: "yt-dlp",
                 }
                 renderMediaPopup()
+                requestYtDlpQualities(ytdlpPageMedia)
             }
 
             MediaPopup.setItemClickListener(async (media) => {
                 try {
                     const downloadPage = !isTopFrame && media.pageUrl ? media.pageUrl : location.href
                     const suggestedName = media.suggestedFullName || media.displayName || null
-                    if (ytdlpPageUris.has(media.uri) || media.protected || media.requiresYtDlp) {
-                        // Encrypted HLS and DASH manifests are not real direct
-                        // downloads: let yt-dlp resolve keys/quality instead.
+                    if (ytdlpPageUris.has(media.uri)
+                        || media.protected
+                        || media.requiresYtDlp
+                        || media.selectedFormatId
+                        || media.selectedQualityId) {
+                        // Encrypted HLS, DASH manifests, and explicit quality/audio choices
+                        // go through yt-dlp so exact format selection & audio muxing work.
                         await addYtDlpPageDownload(
                             media.uri,
                             suggestedName,
                             downloadPage,
                             media.requestHeaders ?? null,
+                            media.selectedFormatId ?? null,
+                            media.selectedQualityId ?? null,
                         )
                         MediaPopup.toggleList(false)
                         return
@@ -255,12 +344,21 @@ export default defineExtensionEntry()
                 lastDetectedGeneration = message.generation
                 sniffedMedia = message.items ?? []
                 renderMediaPopup()
+                for (const item of sniffedMedia) {
+                    if (shouldProbeMediaQualities(item)) {
+                        requestYtDlpQualities(item)
+                    }
+                }
             }
 
             // SPA / back-forward navigation reuses this document instance.
             window.addEventListener("popstate", () => {
                 sniffedMedia = []
                 lastDetectedGeneration = -1
+                probedQualitiesByUrl.clear()
+                probedVariantChildUrls.clear()
+                probeRequestedUrls.clear()
+                sniffedProbeCount = 0
                 applyYtDlpPageEntry(null)
                 MediaPopup.resetForNavigation()
             })

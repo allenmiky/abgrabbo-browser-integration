@@ -4,7 +4,7 @@ import {getUrlMediaHint} from "~/media/MediaUrlHints";
 
 const TIMEOUT_MS = 4_000
 const MAX_BODY_BYTES = 128 * 1024
-const MAX_RANGE_BYTES = 4096
+const MAX_RANGE_BYTES = 64 * 1024
 const CACHE_TTL_MS = 5 * 60 * 1_000
 const FAILURE_TTL_MS = 30 * 1_000
 

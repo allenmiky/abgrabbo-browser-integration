@@ -310,13 +310,18 @@ export function applyMediaNaming(
             displayName: itemBase,
             suggestedFullName: buildSuggestedFullName(itemBase, extension),
             variants: item.variants?.map(variant => {
-                const quality = variant.resolution
-                    ?? (variant.bandwidth ? variant.bandwidth : null)
-                const variantBase = quality ? `${itemBase} - ${quality}` : itemBase
                 const variantExtension = extensionForMedia(variant)
+                const labelPart = variant.isAudioOnly
+                    ? "Audio Only"
+                    : (variant.resolution ?? (variant.bandwidth ? variant.bandwidth : null))
+                const variantBase = labelPart ? `${itemBase} - ${labelPart}` : itemBase
+                const fallbackQualityLabel = variant.qualityLabel
+                    ?? variant.resolution
+                    ?? (variant.isAudioOnly ? "Audio Only" : undefined)
                 return {
                     ...variant,
                     extension: variantExtension,
+                    qualityLabel: fallbackQualityLabel,
                     displayName: variantBase,
                     suggestedFullName: buildSuggestedFullName(variantBase, variantExtension),
                 }

@@ -1,7 +1,7 @@
 import isNetworkError from "is-network-error";
 import {HttpApiError, NetworkError} from "~/backend/BackendError";
 import {AddDownloadRequest} from "~/interfaces/AddDownloadRequest";
-import {IAppApi} from "~/backend/IAppApi";
+import {IAppApi, ProbeQualitiesRequest, ProbeQualitiesResponse} from "~/backend/IAppApi";
 import {getLatestConfig} from "~/configs/Config";
 import {isNullOrBlank} from "~/utils/StringUtils";
 import {head} from "lodash";
@@ -32,11 +32,12 @@ export class HttpApi implements IAppApi {
     private async request(
         path: string,
         payload: any,
+        timeoutMs: number = REQUEST_TIMEOUT_MS,
     ) {
         let lastError: unknown
         for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
             try {
-                return await this.requestOnce(path, payload)
+                return await this.requestOnce(path, payload, timeoutMs)
             } catch (e) {
                 lastError = e
                 if (!this.isRetryable(e) || attempt === MAX_ATTEMPTS - 1) {
@@ -50,6 +51,7 @@ export class HttpApi implements IAppApi {
     private async requestOnce(
         path: string,
         payload: any,
+        timeoutMs: number = REQUEST_TIMEOUT_MS,
     ) {
         const apiKey = getLatestConfig().apiKey
         const headers: HeadersInit = {}
@@ -57,7 +59,7 @@ export class HttpApi implements IAppApi {
             headers[Constants.authHeaderName] = apiKey
         }
         const controller = new AbortController()
-        const id = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+        const id = setTimeout(() => controller.abort(), timeoutMs)
         let response: Response
         try {
             response = await fetch(this.apiUrl + path, {
@@ -89,5 +91,10 @@ export class HttpApi implements IAppApi {
     async ping(): Promise<boolean> {
         await this.request("ping", null)
         return true
+    }
+
+    async probeQualities(request: ProbeQualitiesRequest): Promise<ProbeQualitiesResponse> {
+        const response = await this.request("probe-qualities", request, 25_000)
+        return await response.json() as ProbeQualitiesResponse
     }
 }

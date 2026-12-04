@@ -484,13 +484,13 @@ function getBestChipText(items: DownloadableMedia[]): string {
 }
 
 function getBadgeText(item: DownloadableMedia, index: number): string {
-    if (item.pageFallback) return "PAGE"
-    if (item.protected) return "DRM"
-    if (item.manifestKind === "hls") return "HLS"
-    if (item.manifestKind === "dash") return "DASH"
     if (item.isAudioOnly) return "AUDIO"
-    if (item.isVideoOnly) return "VIDEO"
+    if (item.pageFallback && !item.selectedQualityId) return "PAGE"
+    if (item.protected && !item.selectedQualityId) return "DRM"
     if (item.resolution) return item.resolution
+    if (item.manifestKind === "hls" && !item.selectedQualityId) return "HLS"
+    if (item.manifestKind === "dash" && !item.selectedQualityId) return "DASH"
+    if (item.isVideoOnly) return "VIDEO"
     if (item.extension) return item.extension.toUpperCase()
     return `#${index + 1}`
 }
@@ -985,7 +985,9 @@ function createItemElement(item: DownloadableMedia, index: number, child = false
 
     const title = document.createElement("span")
     title.className = "row-title"
-    title.textContent = item.displayName ?? "Unnamed media"
+    title.textContent = (child && item.qualityLabel)
+        ? item.qualityLabel
+        : (item.displayName ?? "Unnamed media")
     main.appendChild(title)
     el.appendChild(main)
 
@@ -1039,13 +1041,14 @@ function createItemElement(item: DownloadableMedia, index: number, child = false
     })
 
     if (!child && item.variants?.length) {
-        const count = item.variantCount ?? item.variants.length + 1
+        const count = item.variants.length
+        const autoExpand = currentItems.length === 1
         const toggle = document.createElement("div")
         toggle.className = "variant-toggle"
-        toggle.textContent = `▸ ${count} qualities`
+        toggle.textContent = `${autoExpand ? "▾" : "▸"} ${count} qualities & audio`
         const subList = document.createElement("div")
         subList.className = "variant-list"
-        subList.style.display = "none"
+        subList.style.display = autoExpand ? "block" : "none"
         item.variants.forEach((variant, vIdx) => {
             subList.appendChild(createItemElement(variant, vIdx, true))
         })
@@ -1053,7 +1056,7 @@ function createItemElement(item: DownloadableMedia, index: number, child = false
             e.stopPropagation()
             const opened = subList.style.display === "block"
             subList.style.display = opened ? "none" : "block"
-            toggle.textContent = `${opened ? "▸" : "▾"} ${count} qualities`
+            toggle.textContent = `${opened ? "▸" : "▾"} ${count} qualities & audio`
             placeMenu()
         })
         el.appendChild(toggle)

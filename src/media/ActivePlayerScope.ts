@@ -199,3 +199,95 @@ export function scopeMediaToActivePlayer(
 
     return [...scoped, ...fallbacks]
 }
+
+const MIN_SECONDARY_HTTP_VIDEO_BYTES = 2 * 1024 * 1024 // 2 MB
+const GOOGLEVIDEO_PLAYBACK_PATTERN = /^https?:\/\/[^/]*\.googlevideo\.com\/videoplayback(?:[/?#]|$)/i
+const STREAM_RANGE_QUERY_PATTERN = /[?&](?:range=\d+-\d+|bytestart=\d+|byteend=\d+)(?:&|$)/i
+
+export function parseSizeToBytes(size: string | undefined): number | null {
+    if (!size) return null
+    const m = size.trim().match(/^([\d.]+)\s*(B|KB|MB|GB|TB)$/i)
+    if (!m) return null
+    const val = Number(m[1])
+    if (!Number.isFinite(val)) return null
+    const multipliers: Record<string, number> = {
+        b: 1,
+        kb: 1024,
+        mb: 1024 ** 2,
+        gb: 1024 ** 3,
+        tb: 1024 ** 4,
+    }
+    return val * (multipliers[m[2].toLowerCase()] ?? 1)
+}
+
+function isPrimaryStream(item: DownloadableMedia, allItems: DownloadableMedia[], ytDlpPagePresent: boolean): boolean {
+    if (ytDlpPagePresent && item.extension === "yt-dlp") return true
+    if (item.pageFallback || item.protected || item.requiresYtDlp) return true
+    if (item.type === "hls" || item.manifestKind === "hls" || item.manifestKind === "dash") return true
+    if (item.type === "http") {
+        const bytes = parseSizeToBytes(item.size)
+        if (bytes !== null && bytes >= MIN_SECONDARY_HTTP_VIDEO_BYTES) return true
+        // If there are only direct http items without yt-dlp/manifests, verified or larger items stay primary.
+        if (item.verification === "verified" && bytes === null) return true
+    }
+    return allItems.length === 1
+}
+
+/**
+ * Safely hide obvious playback chunk / tiny preview noise in the popup when the page
+ * already has a real primary stream (such as yt-dlp page handling on YouTube, or an HLS master on Kick),
+ * without altering background media interception or download logic.
+ */
+export function filterJunkLinksForPopup(
+    items: DownloadableMedia[],
+    hasYtDlpPage: boolean,
+): DownloadableMedia[] {
+    if (items.length === 0) return items
+
+    const nonChunk = items.filter((item) => {
+        if (item.extension === "yt-dlp" || item.pageFallback) return true
+        if (GOOGLEVIDEO_PLAYBACK_PATTERN.test(item.uri)) {
+            if (hasYtDlpPage
+                || item.verification === "unverified"
+                || STREAM_RANGE_QUERY_PATTERN.test(item.uri)) {
+                return false
+            }
+        }
+        return true
+    })
+
+    const base = nonChunk.length > 0 ? nonChunk : items
+    const hasMainStream = hasYtDlpPage || base.some(item => isPrimaryStream(item, base, hasYtDlpPage))
+    if (!hasMainStream || base.length <= 1) {
+        return base
+    }
+
+    const filtered = base.filter((item) => {
+        if (item.extension === "yt-dlp" || item.pageFallback || item.protected || item.requiresYtDlp) {
+            return true
+        }
+        if (item.type === "hls" || item.manifestKind === "hls" || item.manifestKind === "dash") {
+            return true
+        }
+        // Drop URL query byte-range chunk URLs when a real main stream is already available.
+        if (STREAM_RANGE_QUERY_PATTERN.test(item.uri)) {
+            return false
+        }
+        // Drop failed-probe unverified HTTP playback URLs when a primary stream exists.
+        if (item.type === "http" && item.verification === "unverified") {
+            return false
+        }
+        // Drop tiny (< 2 MB) HTTP video previews/bumpers when an HLS/yt-dlp/main video already exists.
+        const bytes = parseSizeToBytes(item.size)
+        if (item.type === "http"
+            && !item.isAudioOnly
+            && item.mediaKind !== "audio"
+            && bytes !== null
+            && bytes < MIN_SECONDARY_HTTP_VIDEO_BYTES) {
+            return false
+        }
+        return true
+    })
+
+    return filtered.length > 0 ? filtered : base
+}

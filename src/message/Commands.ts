@@ -11,4 +11,5 @@ export const DefinedCommands = Object.freeze({
     GET_PLATFORM: "get_platform",
     DOWNLOADABLE_MEDIA_DETECTED: "downloadable_media_detected",
     GET_DETECTED_MEDIA: "get_detected_media",
+    PROBE_QUALITIES: "probe_qualities",
 })

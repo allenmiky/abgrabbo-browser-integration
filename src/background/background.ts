@@ -3,7 +3,7 @@ import * as backend from "~/backend/Backend"
 import * as Backend from "~/backend/Backend"
 import {redirectDownloadLinksToMe} from "~/linkgrabber/LinkGrabber";
 import {onMessage} from "webext-bridge/background";
-import {addDownload, getHeadersForUrls} from "~/background/actions";
+import {addDownload, getHeadersForUrls, probePageQualities} from "~/background/actions";
 import {keepListeningToEvents} from "~/utils/extension-api";
 import {IS_MV3} from "~/utils/ManifestUtil";
 import {setHoldingKey} from "~/background/BackgroundSharedState";
@@ -43,6 +43,14 @@ function receiveMessageFromContentScripts() {
     // already seen the media response, so the original push would be lost.
     onMessage(DefinedCommands.GET_DETECTED_MEDIA, (msg) => {
         return mediaRegistry.getDetectedMediaForTab(msg.sender.tabId)
+    })
+    onMessage(DefinedCommands.PROBE_QUALITIES, async (msg) => {
+        const payload = msg.data as {
+            link: string
+            downloadPage?: string | null
+            headers?: Record<string, string> | null
+        }
+        return await probePageQualities(payload.link, payload.downloadPage, payload.headers)
     })
 }
 

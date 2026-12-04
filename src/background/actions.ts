@@ -8,6 +8,76 @@ import {getLatestConfig} from "~/configs/Config";
 import {run} from "~/utils/ScopeFunctions";
 import {getBrowserProxy} from "~/utils/BrowserProxy";
 import {registerBrowserFallback} from "~/background/BrowserDownloadFallback";
+import {collectCookiesNetscape} from "~/utils/CookiesUtil";
+import type {ProbeQualitiesResponse} from "~/backend/IAppApi";
+
+const PROBE_CACHE_TTL_MS = 5 * 60 * 1_000
+const probeCache = new Map<string, { at: number, response: ProbeQualitiesResponse }>()
+const probeInFlight = new Map<string, Promise<ProbeQualitiesResponse>>()
+
+function mergeProbeHeaders(
+    baseHeaders: DownloadRequestHeaders | null,
+    extraHeaders: DownloadRequestHeaders | null | undefined,
+    downloadPage?: string | null,
+): DownloadRequestHeaders | null {
+    const merged: DownloadRequestHeaders = {...(baseHeaders ?? {})}
+    if (extraHeaders) {
+        for (const [k, v] of Object.entries(extraHeaders)) {
+            if (v) merged[k] = v
+        }
+    }
+    const hasReferer = Object.keys(merged).some(k => k.toLowerCase() === "referer")
+    if (!hasReferer && downloadPage && /^https?:/i.test(downloadPage)) {
+        merged["Referer"] = downloadPage
+    }
+    return Object.keys(merged).length > 0 ? merged : null
+}
+
+export async function probePageQualities(
+    link: string,
+    downloadPage?: string | null,
+    extraHeaders?: DownloadRequestHeaders | null,
+): Promise<ProbeQualitiesResponse> {
+    const trimmed = link?.trim()
+    if (!trimmed) return {qualities: []}
+    const cached = probeCache.get(trimmed)
+    if (cached && Date.now() - cached.at < PROBE_CACHE_TTL_MS) {
+        return cached.response
+    }
+    const existing = probeInFlight.get(trimmed)
+    if (existing) {
+        return existing
+    }
+    const task = (async (): Promise<ProbeQualitiesResponse> => {
+        try {
+            const config = getLatestConfig()
+            const [ytCookies, baseHeaders, browserProxy] = await Promise.all([
+                collectCookiesNetscape(downloadPage || trimmed),
+                config.sendHeaders ? getHeadersForUrl(trimmed) : Promise.resolve(null),
+                getBrowserProxy(),
+            ])
+            const headers = config.sendHeaders
+                ? mergeProbeHeaders(baseHeaders, extraHeaders, downloadPage)
+                : (extraHeaders ?? null)
+            const response = await backend.probeQualities({
+                link: trimmed,
+                headers,
+                ytCookies,
+                browserProxy,
+            })
+            if (response.qualities.length > 0) {
+                probeCache.set(trimmed, {at: Date.now(), response})
+            }
+            return response
+        } catch {
+            return {qualities: []}
+        } finally {
+            probeInFlight.delete(trimmed)
+        }
+    })()
+    probeInFlight.set(trimmed, task)
+    return task
+}
 
 export async function addDownload(
     data: DownloadRequestItem[],

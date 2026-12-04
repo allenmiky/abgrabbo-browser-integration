@@ -19,6 +19,7 @@ import {
 } from "~/media/MediaUrlHints";
 import {ManifestClassification} from "~/media/ManifestClassifier";
 import {fetchManifestClassification} from "~/media/ManifestFetcher";
+import {extractManifestVariantMedia} from "~/media/ManifestVariants";
 import {
     findMasterCandidates,
     MediaRequestLogEntry,
@@ -53,6 +54,8 @@ type MediaLinkToProcess = {
     hidden?: boolean,
     /** Content-based classification, kept for labels and the debug log. */
     classification?: ManifestClassification,
+    /** Raw manifest snippet used to expose resolution + audio options in popup. */
+    manifestText?: string,
 }
 
 export interface OnMedialListUpdated {
@@ -246,6 +249,7 @@ export class MediaOnTab {
             )
             if (fetched) {
                 this.applyClassification(mediaToProcess, fetched.classification)
+                mediaToProcess.manifestText = fetched.text
                 debugLog("DASH manifest", url, fetched.classification.reason, "kind:", fetched.classification.trackKind, fetched.classification.encrypted ? "DRM" : "clear")
             } else {
                 debugLog("DASH manifest fetch failed, will use yt-dlp fallback", url)
@@ -299,11 +303,13 @@ export class MediaOnTab {
             ?? (urlHint.kind === "video" || urlHint.kind === "audio" ? urlHint.kind : null)
 
         if (classification.container === "dash") {
+            mediaToProcess.manifestText = fetched.text
             this.publishDashManifest(mediaToProcess, url, requestHeaders, classification)
             return
         }
 
         if (classification.kind === "master") {
+            mediaToProcess.manifestText = fetched.text
             this.publishHlsMaster(
                 mediaToProcess,
                 url,
@@ -433,15 +439,15 @@ export class MediaOnTab {
             : inferPlaylistKind(playlist)
         media.mediaKind = kind ?? undefined
         const filename = getFileFromUrl(playlist.segments[0].uri)
-        const extension = filename && getFileExtension(filename)
-        if (extension !== "ts") {
-            // Keep the manifest visible and let yt-dlp/ffmpeg handle fMP4
-            // (.m4s), extensionless, and other segment layouts.
-            debugLog("media playlist non-ts segments, fallback via yt-dlp", url, "segment extension:", extension)
+        const extension = filename && getFileExtension(filename)?.toLowerCase()
+        if (extension === "m3u8" || extension === "m3u" || extension === "mpd") {
+            debugLog("media playlist nested playlist segment, fallback via yt-dlp", url, "segment extension:", extension)
             this.publishHlsFallback(media, url, requestHeaders)
             return
         }
-        media.fileExtension = extension
+        media.fileExtension = kind === "audio"
+            ? "m4a"
+            : (extension === "ts" ? "ts" : "mp4")
         media.type = "hls"
         media.link = url
         media.duration = _.sumBy(playlist.segments, value => value.duration)
@@ -647,6 +653,11 @@ export type DownloadableMedia = {
     /** HLS/DASH qualities behind one row. Clicking a child downloads that quality. */
     variants?: DownloadableMedia[],
     variantCount?: number,
+    /** Short human-readable label for child quality/audio rows inside the popup. */
+    qualityLabel?: string,
+    /** Forwarded to yt-dlp in the desktop app so chosen resolution/audio matches in UI. */
+    selectedFormatId?: string,
+    selectedQualityId?: string,
     /** DRM/encrypted or manifest-only: use yt-dlp instead of a fake direct link. */
     protected?: boolean,
     requiresYtDlp?: boolean,
@@ -690,7 +701,8 @@ function createDownloadableMedia(
     if (mediaLinkToProcess.isEncrypted) {
         // Show it as Protected instead of silently dropping it. The popup sends
         // this through yt-dlp, which can work with cookies.
-        return {
+        const encryptedType = mediaLinkToProcess.type ?? "hls"
+        const encryptedBase = {
             uri: mediaLinkToProcess.link,
             requestHeaders: mediaLinkToProcess.requestHeaders,
             displayName: name,
@@ -699,17 +711,30 @@ function createDownloadableMedia(
             pageUrl: pageInfo.pageUrl,
             fileName: mediaLinkToProcess.name,
             hasExplicitFileName: mediaLinkToProcess.hasExplicitFileName,
-            type: mediaLinkToProcess.type ?? "hls",
+            type: encryptedType,
             extension: mediaLinkToProcess.fileExtension ?? "mp4",
             mediaKind: mediaLinkToProcess.mediaKind,
             detectedAt: mediaLinkToProcess.detectedAt,
             isAudioOnly: mediaLinkToProcess.mediaKind === "audio" || undefined,
             isVideoOnly: mediaLinkToProcess.classification?.videoOnly || undefined,
             manifestKind: mediaLinkToProcess.classification?.container === "dash"
-                ? "dash"
-                : mediaLinkToProcess.classification?.container === "hls" ? "hls" : undefined,
+                ? "dash" as const
+                : mediaLinkToProcess.classification?.container === "hls" ? "hls" as const : undefined,
             protected: true,
             requiresYtDlp: true,
+        }
+        const variants = mediaLinkToProcess.manifestText
+            ? extractManifestVariantMedia(
+                mediaLinkToProcess.link,
+                mediaLinkToProcess.manifestText,
+                mediaLinkToProcess.classification,
+                encryptedBase,
+            )
+            : undefined
+        return {
+            ...encryptedBase,
+            variants,
+            variantCount: variants ? variants.length + 1 : undefined,
         }
     }
     if (!mediaLinkToProcess.type) {
@@ -751,7 +776,7 @@ function createDownloadableMedia(
         : mediaLinkToProcess.classification?.container === "hls"
             ? "hls"
             : undefined
-    return {
+    const built: DownloadableMedia = {
         uri: mediaLinkToProcess.link,
         requestHeaders: mediaLinkToProcess.requestHeaders,
         displayName: name,
@@ -773,6 +798,19 @@ function createDownloadableMedia(
         manifestKind,
         requiresYtDlp: mediaLinkToProcess.requiresYtDlp || undefined,
     }
+    const variants = (manifestKind === "hls" || manifestKind === "dash") && mediaLinkToProcess.manifestText
+        ? extractManifestVariantMedia(
+            mediaLinkToProcess.link,
+            mediaLinkToProcess.manifestText,
+            mediaLinkToProcess.classification,
+            built,
+        )
+        : undefined
+    if (variants) {
+        built.variants = variants
+        built.variantCount = variants.length + 1
+    }
+    return built
 }
 
 function inferPlaylistKind(playlist: HLS.MediaPlaylist): "video" | "audio" | null {

@@ -1,4 +1,4 @@
-import {IAppApi} from "~/backend/IAppApi";
+import {IAppApi, ProbeQualitiesRequest, ProbeQualitiesResponse} from "~/backend/IAppApi";
 import {AddDownloadRequest} from "~/interfaces/AddDownloadRequest";
 import _ from "lodash";
 
@@ -40,5 +40,14 @@ export class CompositeAppApi implements IAppApi {
 
     ping(): Promise<boolean> {
         return this.action(api => api.ping())
+    }
+
+    probeQualities(request: ProbeQualitiesRequest): Promise<ProbeQualitiesResponse> {
+        return this.action(api => {
+            if (!api.probeQualities) {
+                return Promise.resolve({qualities: []})
+            }
+            return api.probeQualities(request)
+        })
     }
 }
