@@ -54,7 +54,7 @@ const patterns: YtDlpPagePattern[] = [
     },
     {
         name: "bilibili",
-        test: /^(?:https?:)?\/\/(?:[\w-]+\.)*(?:bilibili\.com\/video\/|b23\.tv\/)/i,
+        test: /^(?:https?:)?\/\/(?:[\w-]+\.)*(?:bilibili\.com\/(?:[a-z]{2}\/)?video\/|bilibili\.tv\/|b23\.tv\/)/i,
     },
     {
         name: "nicovideo",

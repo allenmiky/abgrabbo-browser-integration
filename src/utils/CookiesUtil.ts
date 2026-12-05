@@ -10,8 +10,8 @@ type BrowserCookie = {
 }
 
 /**
- * Collect cookies for the page (and the YouTube/Google CDN family) from the
- * browser's own cookie store and format them as a Netscape HTTP Cookie File
+ * Collect cookies for the page (and the YouTube/Google CDN family,
+ * and Bilibili CDN family) from the browser's own cookie store and format them as a Netscape HTTP Cookie File
  * string that yt-dlp understands via --cookies.
  */
 export async function collectCookiesNetscape(pageUrl: string): Promise<string | null> {
@@ -27,7 +27,10 @@ export async function collectCookiesNetscape(pageUrl: string): Promise<string | 
         // The page URL can be exotic (blob:, about:); ignore and use domains.
     }
     try {
-        const domains = [".youtube.com", ".google.com", ".googlevideo.com", ".ggpht.com"]
+        const domains = [
+            ".youtube.com", ".google.com", ".googlevideo.com", ".ggpht.com",
+            ".bilibili.com", ".bilivideo.com", ".hdslb.com", ".b23.tv"
+        ]
         const lists = await Promise.all(domains.map(d => browser.cookies.getAll({domain: d})))
         remember(lists.flat() as BrowserCookie[])
     } catch {
@@ -38,8 +41,9 @@ export async function collectCookiesNetscape(pageUrl: string): Promise<string | 
 
     const lines: string[] = ["# Netscape HTTP Cookie File"]
     for (const c of byKey.values()) {
-        const domain = c.domain.startsWith(".") ? c.domain : "." + c.domain
-        const flag = domain.startsWith(".") ? "TRUE" : "FALSE"
+        const includeSubdomains = c.domain.startsWith(".")
+        const domain = c.domain
+        const flag = includeSubdomains ? "TRUE" : "FALSE"
         const secure = c.secure ? "TRUE" : "FALSE"
         const expiry = c.expirationDate ? Math.round(c.expirationDate) : 0
         lines.push(`${domain}\t${flag}\t${c.path}\t${secure}\t${expiry}\t${c.name}\t${c.value}`)

@@ -132,7 +132,6 @@ export async function getHeadersForUrl(
             return `${cookie.name}=${cookie.value}`
         }).join("; ")
         headers["Cookie"] = cookie
-        headers["Host"] = new URL(url).host
         headers["User-Agent"] = navigator.userAgent
         return headers
     } catch (e) {
