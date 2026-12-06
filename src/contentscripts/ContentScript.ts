@@ -237,6 +237,7 @@ export default defineExtensionEntry()
                 // so they can never disagree.
                 MediaPopup.updatePopup(
                     applyMediaNaming(scoped, readNamingCandidates(location.href, activePlayer)),
+                    Configs.getLatestConfig().showTechnicalDetails,
                 )
             }
 
@@ -331,6 +332,14 @@ export default defineExtensionEntry()
                         subtree: true,
                     })
                 }
+                let lastShowTechnicalDetails = Configs.getLatestConfig().showTechnicalDetails
+                Configs.onChanged.addEventListener((config) => {
+                    if (config.showTechnicalDetails === lastShowTechnicalDetails) return
+                    lastShowTechnicalDetails = config.showTechnicalDetails
+                    if (sniffedMedia.length > 0 || domMedia.length > 0 || ytdlpPageMedia !== null) {
+                        renderMediaPopup()
+                    }
+                })
             }
 
             let lastDetectedGeneration = -1

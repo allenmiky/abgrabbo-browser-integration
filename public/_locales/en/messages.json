@@ -172,5 +172,14 @@
   },
   "browser_fallback_failed": {
     "message": "The browser fallback could not start the download."
+  },
+  "config_show_technical_details": {
+    "message": "Show technical badges & downloader labels"
+  },
+  "config_show_technical_details_short": {
+    "message": "Show technical badges"
+  },
+  "config_show_technical_details_description": {
+    "message": "Show engine labels (such as yt-dlp, HLS, DASH, DRM, PAGE) inside the media download popup"
   }
 }

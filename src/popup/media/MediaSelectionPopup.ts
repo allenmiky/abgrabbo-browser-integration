@@ -1,11 +1,13 @@
 import {DownloadableMedia} from "~/media/MediaOnTab"
 import browser from "webextension-polyfill"
 import {isComposedDescendant, querySelectorAllDeep} from "~/utils/DomQuery"
+import {buildMediaSubtitleInfo, getBadgeText, getBestChipText} from "~/popup/media/MediaPopupFormatting"
 
 let popupEl: HTMLDivElement | null = null
 let popupShadow: ShadowRoot | null = null
 let dismissed = false
 let listVisible = false
+let currentShowTechnicalDetails = false
 let onItemClick: ((item: DownloadableMedia) => void) | undefined
 /** Remember where the user dropped the popup so re-renders & SPA nav don't reset it. */
 let droppedPosition: { left: number, top: number } | null = null
@@ -467,34 +469,6 @@ function makeDraggable(wrapper: HTMLDivElement, goBtn: HTMLButtonElement) {
     goBtn.addEventListener("pointercancel", finish)
 }
 
-function getBestChipText(items: DownloadableMedia[]): string {
-    if (items.length === 0) return ""
-    if (items.length === 1) {
-        const first = items[0]
-        if (first.pageFallback) return "PAGE"
-        if (first.protected) return "DRM"
-        if (first.manifestKind === "hls") return "HLS"
-        if (first.manifestKind === "dash") return "DASH"
-        if (first.isAudioOnly) return "AUDIO"
-        if (first.isVideoOnly) return "VIDEO"
-        if (first.resolution) return first.resolution
-        if (first.extension) return first.extension.toUpperCase()
-    }
-    return String(items.length)
-}
-
-function getBadgeText(item: DownloadableMedia, index: number): string {
-    if (item.isAudioOnly) return "AUDIO"
-    if (item.pageFallback && !item.selectedQualityId) return "PAGE"
-    if (item.protected && !item.selectedQualityId) return "DRM"
-    if (item.resolution) return item.resolution
-    if (item.manifestKind === "hls" && !item.selectedQualityId) return "HLS"
-    if (item.manifestKind === "dash" && !item.selectedQualityId) return "DASH"
-    if (item.isVideoOnly) return "VIDEO"
-    if (item.extension) return item.extension.toUpperCase()
-    return `#${index + 1}`
-}
-
 function createPopup(): HTMLDivElement {
     if (popupEl) return popupEl
     ensureGlobalListeners()
@@ -516,6 +490,7 @@ function createPopup(): HTMLDivElement {
       .pill, .menu {
         --abdm-bg: #202125;
         --abdm-hover: #2c2e33;
+        --abdm-quality-hover: rgba(106, 165, 255, .12);
         --abdm-border: #3a3d43;
         --abdm-text: #e9eaec;
         --abdm-muted: #9aa0a6;
@@ -528,6 +503,7 @@ function createPopup(): HTMLDivElement {
       .pill.light, .menu.light {
         --abdm-bg: #ffffff;
         --abdm-hover: #f1f4f8;
+        --abdm-quality-hover: rgba(26, 111, 212, .08);
         --abdm-border: #dde2e8;
         --abdm-text: #202328;
         --abdm-muted: #70767e;
@@ -769,12 +745,21 @@ function createPopup(): HTMLDivElement {
         border-radius: 4px;
         cursor: pointer;
         gap: 2px;
+        transition: background-color 120ms ease, opacity 120ms ease;
       }
-      .row-item:hover {
+      .row-item:hover:not(:has(.variant-list:hover, .variant-toggle:hover)) {
         background: var(--abdm-hover);
       }
       .row-item.child {
-        padding-left: 20px;
+        margin-left: 6px;
+        padding: 5px 8px 5px 12px;
+      }
+      .row-item.child:hover {
+        background: var(--abdm-quality-hover);
+        opacity: 0.85;
+      }
+      .row-item.child:hover .row-badge {
+        border-color: var(--abdm-accent);
       }
       .row-main {
         display: flex;
@@ -980,7 +965,7 @@ function createItemElement(item: DownloadableMedia, index: number, child = false
 
     const badge = document.createElement("span")
     badge.className = "row-badge"
-    badge.textContent = getBadgeText(item, index)
+    badge.textContent = getBadgeText(item, index, currentShowTechnicalDetails)
     main.appendChild(badge)
 
     const title = document.createElement("span")
@@ -991,44 +976,19 @@ function createItemElement(item: DownloadableMedia, index: number, child = false
     main.appendChild(title)
     el.appendChild(main)
 
-    const details = [
-        item.duration,
-        item.size,
-        item.bandwidth,
-    ].filter(Boolean).join(" · ")
-
-    if (details || item.protected || item.requiresYtDlp || item.verification || item.isAudioOnly || item.isVideoOnly) {
+    const subtitle = buildMediaSubtitleInfo(item, currentShowTechnicalDetails)
+    if (subtitle.details || subtitle.badge) {
         const sub = document.createElement("div")
         sub.className = "row-sub"
-        if (details) {
+        if (subtitle.details) {
             const detSpan = document.createElement("span")
-            detSpan.textContent = details
+            detSpan.textContent = subtitle.details
             sub.appendChild(detSpan)
         }
-        if (item.protected) {
+        if (subtitle.badge) {
             const ver = document.createElement("span")
-            ver.className = "row-ver unverified"
-            ver.textContent = "protected · via yt-dlp"
-            sub.appendChild(ver)
-        } else if (item.requiresYtDlp) {
-            const ver = document.createElement("span")
-            ver.className = "row-ver unverified"
-            ver.textContent = item.pageFallback ? "via yt-dlp (full page)" : "via yt-dlp"
-            sub.appendChild(ver)
-        } else if (item.isAudioOnly) {
-            const hint = document.createElement("span")
-            hint.className = "row-ver unverified"
-            hint.textContent = "audio only"
-            sub.appendChild(hint)
-        } else if (item.isVideoOnly) {
-            const hint = document.createElement("span")
-            hint.className = "row-ver unverified"
-            hint.textContent = "video only (no sound)"
-            sub.appendChild(hint)
-        } else if (item.verification) {
-            const ver = document.createElement("span")
-            ver.className = `row-ver ${item.verification}`
-            ver.textContent = item.verification === "verified" ? "Verified" : "Unverified"
+            ver.className = `row-ver ${subtitle.badge.tone}`
+            ver.textContent = subtitle.badge.text
             sub.appendChild(ver)
         }
         el.appendChild(sub)
@@ -1081,9 +1041,10 @@ export function resetForNavigation() {
     // Keep droppedPosition: user's chosen spot persists across SPA navigation.
 }
 
-export function updatePopup(items: DownloadableMedia[]) {
+export function updatePopup(items: DownloadableMedia[], showTechnicalDetails = false) {
     if (dismissed) return
 
+    currentShowTechnicalDetails = showTechnicalDetails
     currentItems = items ?? []
     if (currentItems.length === 0) {
         popupEl?.remove()
@@ -1113,7 +1074,7 @@ export function updatePopup(items: DownloadableMedia[]) {
         shadow.querySelector<HTMLDivElement>(".menu")?.classList.toggle("light", light)
 
         const chipEl = shadow.querySelector<HTMLSpanElement>(".chip")
-        if (chipEl) chipEl.textContent = getBestChipText(currentItems)
+        if (chipEl) chipEl.textContent = getBestChipText(currentItems, currentShowTechnicalDetails)
 
         const mhTitle = shadow.querySelector<HTMLSpanElement>(".mh .t")
         const mhSub = shadow.querySelector<HTMLSpanElement>(".mh .s")

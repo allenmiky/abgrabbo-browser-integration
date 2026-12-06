@@ -2,34 +2,79 @@
 @tailwind components;
 @tailwind utilities;
 
-@layer base {
-  :root {
-    --bg: #2b2b2b;
-    --panel: #2e2e2e;
-    --side: #262626;
-    --bar: #353535;
-    --line: #404040;
-    --text: #e6e6e6;
-    --dim: #93939a;
-    --a: #2f7bf2;
-    --a2: #4a8df6;
-    --sel: #2f6fe0;
-    --ok: #32d74b;
-    --ctl: #1f1f1f;
-  }
+/* Semantic tokens — Grabbo macOS Mojave inspired theme (matches grabbo-site) */
+:root {
+  --surface: 246 246 248;
+  --raised: 255 255 255;
+  --border: 226 232 240;
+  --content: 29 29 31;
+  --content-muted: 100 116 139;
+  --ctl-bg: #ffffff;
+  --ctl-border: #cbd5e1;
+  --ctl-text: #1d1d1f;
+  --toggle-off: #cbd5e1;
+  --grabbo-blue: #007aff;
+  --grabbo-blue-hover: #0062cc;
+}
 
+.dark {
+  --surface: 28 28 30;
+  --raised: 44 44 46;
+  --border: 60 60 67;
+  --content: 255 255 255;
+  --content-muted: 142 142 147;
+  --ctl-bg: #1c1c1e;
+  --ctl-border: #3c3c43;
+  --ctl-text: #ffffff;
+  --toggle-off: #48484a;
+  --grabbo-blue: #007aff;
+  --grabbo-blue-hover: #0062cc;
+}
+
+@layer base {
   body {
     margin: 0;
-    background: var(--bg);
-    color: var(--text);
-    font-family: "JetBrains Mono", "Fira Code", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-    font-size: 12px;
-    line-height: 1.4;
+    background: rgb(var(--surface));
+    color: rgb(var(--content));
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", Inter, system-ui, sans-serif;
+    font-size: 12.5px;
+    line-height: 1.45;
     -webkit-font-smoothing: antialiased;
+  }
+
+  code,
+  kbd,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
   }
 }
 
-/* Custom Grabbo Titlebar */
+@layer components {
+  /* Grabbo 3D press simulation matching grabbo-site/src/styles/globals.css */
+  .btn-3d {
+    position: relative;
+    border-bottom-width: 2px;
+    transition: transform 0.12s ease-out, border-bottom-width 0.12s ease-out, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  }
+  .btn-3d:active:not(:disabled) {
+    transform: translateY(1px);
+    border-bottom-width: 1px;
+  }
+
+  /* Grabbo site button tokens */
+  .grabbo-btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-[5px] px-3 py-1.5 text-xs font-medium transition-all duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-grabbo-blue-500/50 active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50 btn-3d;
+  }
+  .grabbo-btn-primary {
+    @apply bg-grabbo-blue-600 text-white border border-grabbo-blue-700 hover:bg-grabbo-blue-700 active:bg-grabbo-blue-800;
+  }
+  .grabbo-btn-outline {
+    @apply border border-grabbo-gray-200 bg-white text-grabbo-gray-600 hover:border-grabbo-gray-300 hover:text-grabbo-gray-900 dark:border-grabbo-mac-border dark:bg-grabbo-mac-raised dark:text-grabbo-mac-gray dark:hover:border-grabbo-mac-borderLight dark:hover:text-grabbo-mac-content;
+  }
+}
+
+/* Custom Grabbo Mojave Titlebar (toolbar popup & window chrome) */
 .grabbo-titlebar {
   position: relative;
   display: flex;
@@ -37,8 +82,8 @@
   justify-content: space-between;
   height: 36px;
   padding: 0 12px;
-  background: linear-gradient(#3a3a3a, #303030);
-  border-bottom: 1px solid #000;
+  background: rgb(var(--raised));
+  border-bottom: 1px solid rgb(var(--border));
   user-select: none;
 }
 
@@ -55,52 +100,82 @@
   display: inline-block;
 }
 
-/* Buttons matching User Theme */
+.hero-showcase-shadow {
+  box-shadow:
+    0 20px 45px -12px rgba(15, 23, 42, 0.22),
+    0 8px 20px -6px rgba(15, 23, 42, 0.12) !important;
+}
+
+.dark .hero-showcase-shadow {
+  box-shadow:
+    0 24px 55px -12px rgba(0, 0, 0, 0.65),
+    0 10px 24px -6px rgba(0, 0, 0, 0.45) !important;
+}
+
+/* DaisyUI / fallback button alignment */
 .btn, button.btn {
   font-family: inherit !important;
-  border-radius: 4px !important;
+  border-radius: 5px !important;
   font-weight: 500 !important;
   font-size: 12px !important;
-  transition: all 0.15s ease !important;
+  box-shadow: none !important;
+  transition: transform 0.12s ease-out, background-color 0.15s ease, border-color 0.15s ease !important;
 }
 
 .btn-primary {
-  background: var(--a) !important;
-  border-color: #0006 !important;
+  background: var(--grabbo-blue) !important;
+  border: 1px solid #0062cc !important;
+  border-bottom-width: 2px !important;
   color: #ffffff !important;
 }
 
 .btn-primary:hover {
-  background: var(--a2) !important;
-  filter: brightness(1.12);
+  background: var(--grabbo-blue-hover) !important;
+}
+
+.btn-primary:active {
+  transform: translateY(1px);
+  border-bottom-width: 1px !important;
 }
 
 .btn-secondary {
-  background: #4a4a4a !important;
-  border: 1px solid #0006 !important;
-  color: var(--text) !important;
+  background: var(--ctl-bg) !important;
+  border: 1px solid var(--ctl-border) !important;
+  border-bottom-width: 2px !important;
+  color: var(--ctl-text) !important;
 }
 
 .btn-secondary:hover {
-  filter: brightness(1.15);
-  background: #555555 !important;
+  border-color: #64748b !important;
 }
 
-/* Sleek Checkbox Toggle */
+.dark .btn-secondary {
+  background: #2c2c2e !important;
+  border-color: #3c3c43 !important;
+  color: #8e8e93 !important;
+}
+
+.dark .btn-secondary:hover {
+  border-color: #48484a !important;
+  color: #ffffff !important;
+}
+
+/* macOS Switch Toggle */
 input[type=checkbox].checkbox, .checkbox {
   appearance: none !important;
   -webkit-appearance: none !important;
-  width: 32px !important;
-  height: 18px !important;
+  width: 34px !important;
+  height: 19px !important;
   padding: 0 !important;
   border: 0 !important;
-  border-radius: 9px !important;
-  background: #5a5a5a !important;
+  border-radius: 9999px !important;
+  background: var(--toggle-off) !important;
   position: relative !important;
   cursor: pointer !important;
   vertical-align: middle !important;
   flex: none !important;
-  transition: background 0.15s ease !important;
+  box-shadow: none !important;
+  transition: background-color 0.15s ease !important;
 }
 
 input[type=checkbox].checkbox:after, .checkbox:after {
@@ -108,52 +183,54 @@ input[type=checkbox].checkbox:after, .checkbox:after {
   position: absolute !important;
   top: 2px !important;
   left: 2px !important;
-  width: 14px !important;
-  height: 14px !important;
+  width: 15px !important;
+  height: 15px !important;
   border-radius: 50% !important;
   background: #ffffff !important;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4) !important;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25) !important;
   transition: transform 0.15s ease !important;
 }
 
 input[type=checkbox].checkbox:checked, .checkbox:checked {
-  background: var(--a) !important;
+  background: var(--grabbo-blue) !important;
 }
 
 input[type=checkbox].checkbox:checked:after, .checkbox:checked:after {
-  transform: translateX(14px) !important;
+  transform: translateX(15px) !important;
 }
 
-/* Input, select, textarea styling */
+/* Input, select, textarea styling matching 5px radius & flat border */
 input:not([type=checkbox]), select, textarea {
   font-family: inherit !important;
   font-size: 12px !important;
-  color: var(--text) !important;
-  background: var(--ctl) !important;
-  border: 1px solid var(--line) !important;
-  border-radius: 4px !important;
-  padding: 4px 8px !important;
+  color: var(--ctl-text) !important;
+  background: var(--ctl-bg) !important;
+  border: 1px solid var(--ctl-border) !important;
+  border-radius: 5px !important;
+  padding: 5px 9px !important;
   outline: 0 !important;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease !important;
+  box-shadow: none !important;
+  transition: border-color 0.15s ease !important;
 }
 
 input:focus, select:focus, textarea:focus {
-  border-color: var(--a) !important;
-  box-shadow: 0 0 0 2px rgba(47, 123, 242, 0.45) !important;
+  border-color: var(--grabbo-blue) !important;
+  outline: 2px solid rgba(0, 122, 255, 0.35) !important;
+  outline-offset: 0px !important;
 }
 
-/* Custom Scrollbars */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+/* Subtle scrollbars matching grabbo-site */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--border)) transparent;
 }
-::-webkit-scrollbar-track {
-  background: var(--side);
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
 }
-::-webkit-scrollbar-thumb {
-  background: var(--line);
-  border-radius: 3px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: #555555;
+*::-webkit-scrollbar-thumb {
+  background-color: rgb(var(--border));
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: content-box;
 }
