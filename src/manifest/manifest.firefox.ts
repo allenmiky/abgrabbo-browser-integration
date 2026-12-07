@@ -16,7 +16,7 @@ export function getManifestForFirefox(): ManifestV2 {
         },
         browser_specific_settings: {
             gecko: {
-                id: "firefox-integration@abdownloadmanager.com",
+                id: "firefox-integration@grabbodm.com",
                 strict_min_version: "140.0",
                 data_collection_permissions: {
                     required: ["none"],
