@@ -848,19 +848,18 @@ function createPopup(): HTMLDivElement {
     `
     shadow.appendChild(styleEl)
 
-    const shell = document.createElement("div")
-    shell.innerHTML = `
+    const shellDoc = new DOMParser().parseFromString(`
       <div class="pill" data-state="ready">
         <button class="go" type="button" title="Click to download · Drag anywhere on screen">
           <span class="grip" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
           <span class="icon">
-            <img src="${iconUrl}" alt="" draggable="false"/>
+            <img alt="" draggable="false"/>
             <svg class="i-sent" viewBox="0 0 16 16" aria-hidden="true">
               <circle cx="8" cy="8" r="8" fill="var(--abdm-green)"/>
               <path d="M4.6 8.2 7 10.5l4.4-4.6" stroke="#fff" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
           </span>
-          <span class="label">${downloadMediaTitle}</span>
+          <span class="label"></span>
           <span class="chip">0</span>
         </button>
         <button class="more" type="button" aria-haspopup="menu" aria-expanded="false" title="Show all media">
@@ -872,7 +871,7 @@ function createPopup(): HTMLDivElement {
       </div>
       <div class="menu" role="menu">
         <div class="mh">
-          <img src="${iconUrl}" alt="" draggable="false"/>
+          <img alt="" draggable="false"/>
           <div class="mh-info">
             <span class="t"></span>
             <span class="s"></span>
@@ -890,9 +889,15 @@ function createPopup(): HTMLDivElement {
           <span>Hide on this page</span>
         </button>
       </div>
-    `
-    while (shell.firstElementChild) {
-        shadow.appendChild(shell.firstElementChild)
+    `, "text/html")
+    shellDoc.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
+        img.src = iconUrl
+    })
+    const labelEl = shellDoc.querySelector<HTMLSpanElement>(".label")
+    if (labelEl) labelEl.textContent = downloadMediaTitle
+    while (shellDoc.body.firstElementChild) {
+        shadow.appendChild(document.importNode(shellDoc.body.firstElementChild, true))
+        shellDoc.body.firstElementChild.remove()
     }
 
     const pill = shadow.querySelector<HTMLDivElement>(".pill")!
@@ -1082,7 +1087,7 @@ export function updatePopup(items: DownloadableMedia[], showTechnicalDetails = f
         if (mhSub) mhSub.textContent = `${currentItems.length} item${currentItems.length === 1 ? "" : "s"} · ${location.hostname || "page"}`
 
         const rows = shadow.querySelector<HTMLDivElement>(".rows")!
-        rows.innerHTML = ""
+        rows.replaceChildren()
         currentItems.forEach((item, idx) => {
             rows.appendChild(createItemElement(item, idx))
         })

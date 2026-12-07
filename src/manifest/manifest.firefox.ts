@@ -17,20 +17,13 @@ export function getManifestForFirefox(): ManifestV2 {
         browser_specific_settings: {
             gecko: {
                 id: "firefox-integration@abdownloadmanager.com",
+                strict_min_version: "140.0",
                 data_collection_permissions: {
-                    required: {
-                        access: [],
-                        collect: [],
-                        share: [],
-                    },
-                    optional: {
-                        access: [],
-                        collect: [],
-                        share: [],
-                    }
-                }
-            }
-        },
+                    required: ["none"],
+                    optional: [],
+                },
+            } as Record<string, unknown>,
+        } as unknown as ManifestV2["browser_specific_settings"],
         browser_action: getBrowserActionInfo(),
         permissions: [
             ...getHostPermissions(),

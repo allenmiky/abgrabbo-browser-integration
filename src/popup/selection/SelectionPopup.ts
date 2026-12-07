@@ -110,14 +110,14 @@ function createUi(position: PositionInPage, onAction: () => void, onCancel: () =
     `;
     shadowRoot.appendChild(styleEl);
 
-    // Create HTML content without inline style
+    // Create static HTML structure without interpolating values into innerHTML
     const popupString = `
 <div dir="ltr" class="abdm">
     <div class="download-btn">
         <div class="appIcon">
-            <img src="${iconUrl}" alt="App Icon"/>
+            <img alt="App Icon"/>
         </div>
-        <span>${downloadSelectedText}</span>
+        <span class="download-label"></span>
     </div>
     <div class="close-btn" title="Close">
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -127,10 +127,15 @@ function createUi(position: PositionInPage, onAction: () => void, onCancel: () =
 </div>
     `;
 
-    // Append the popup content to the shadow root
-    const container = document.createElement("div");
-    container.innerHTML = popupString;
-    shadowRoot.appendChild(container.firstElementChild!);
+    // Append the popup content to the shadow root via DOMParser
+    const parsedPopup = new DOMParser().parseFromString(popupString, "text/html").body.firstElementChild;
+    if (parsedPopup) {
+        const popupNode = document.importNode(parsedPopup, true);
+        popupNode.querySelector<HTMLImageElement>(".appIcon img")?.setAttribute("src", iconUrl);
+        const labelSpan = popupNode.querySelector<HTMLSpanElement>(".download-label");
+        if (labelSpan) labelSpan.textContent = downloadSelectedText;
+        shadowRoot.appendChild(popupNode);
+    }
 
     el.classList.add(AB_DM_POPUP_CLASSNAME);
 
